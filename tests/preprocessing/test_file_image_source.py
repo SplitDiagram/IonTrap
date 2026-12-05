@@ -133,10 +133,11 @@ def test_applies_exif_orientation_before_recording_shape(tmp_path):
     assert frame.metadata["shape"] == [3, 2]
 
 
-def test_preserves_big_endian_16_bit_tiff(tmp_path):
+@pytest.mark.parametrize("dtype", [">u2", "<u2"], ids=["big-endian", "little-endian"])
+def test_preserves_16_bit_tiff_values(tmp_path, dtype):
     """16-bit TIFF variants should retain their grayscale pixel values."""
-    path = tmp_path / "big_endian.tiff"
-    pixels = np.array([[0, 256, 65535], [10, 1000, 32768]], dtype=">u2")
+    path = tmp_path / "sixteen_bit.tiff"
+    pixels = np.array([[0, 256, 65535], [255, 1000, 32768]], dtype=dtype)
     Image.fromarray(pixels).save(path)
 
     frame = FileImageSource().load(path)
@@ -144,6 +145,24 @@ def test_preserves_big_endian_16_bit_tiff(tmp_path):
     np.testing.assert_array_equal(frame.pixels, pixels)
     assert frame.pixels.dtype.kind == "u"
     assert frame.pixels.dtype.itemsize == 2
+
+
+def test_preserves_explicit_little_endian_pillow_mode(tmp_path, monkeypatch):
+    # TIFF decoding commonly reports little-endian pixels as I;16, so supply
+    # a real Pillow I;16L image to exercise that mode explicitly.
+    path = tmp_path / "little_endian.tiff"
+    pixels = np.array([[0, 256, 65535], [255, 1000, 32768]], dtype="<u2")
+    Image.fromarray(pixels).save(path)
+    image = Image.frombytes("I;16L", (3, 2), pixels.tobytes())
+    monkeypatch.setattr(Image, "open", lambda *args, **kwargs: image)
+
+    frame = FileImageSource().load(path)
+
+    np.testing.assert_array_equal(frame.pixels, pixels)
+    assert frame.pixels.dtype.kind == "u"
+    assert frame.pixels.dtype.itemsize == 2
+    assert frame.channels == 1
+    assert frame.metadata["original_mode"] == "I;16L"
 
 
 @pytest.mark.parametrize("is_directory", [False, True])

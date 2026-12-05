@@ -34,7 +34,9 @@ class FileImageSource:
 
             # Convert unusual display modes into RGB.
             # Preserve grayscale and 16-bit/float images.
-            if image.mode not in ("L", "RGB", "RGBA", "I;16", "I", "F"):
+            if image.mode not in (
+                "L", "RGB", "RGBA", "I;16", "I;16B", "I;16L", "I", "F"
+            ):
                 image = image.convert("RGB")
 
             pixels = np.array(image, copy=True)  #main 
