@@ -1,0 +1,11 @@
+.venv/
+.DS_Store
+__pycache__/
+.pytest_cache/
+*.pyc
+
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+
+.env
