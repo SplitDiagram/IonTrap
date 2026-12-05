@@ -68,17 +68,13 @@ class ROIExtractor:
 
         return True
 
+
+
     def extract(
         self,
         pixels: np.ndarray,
         roi: tuple[int, int, int, int] | None
     ) -> np.ndarray:
-        """
-        Extract the requested ROI.
-
-        Returns an independent NumPy array so changes to the
-        cropped image cannot modify the original image.
-        """
 
         if not isinstance(pixels, np.ndarray):
             raise TypeError("pixels must be a NumPy array")
@@ -87,6 +83,9 @@ class ROIExtractor:
             raise ValueError(
                 "Image must be 2D grayscale or 3D colour"
             )
+
+        if pixels.size == 0:
+            raise ValueError("Image cannot be empty")
 
         self.validate_roi(pixels.shape, roi)
 
