@@ -53,6 +53,14 @@ class PreprocessingConfig:
         if not (float("-inf") < self.black_level < float("inf")):
             raise ValueError("black_level must be finite")
 
+        if (
+            not isinstance(self.preprocessing_version, str)
+            or not self.preprocessing_version
+        ):
+            raise ValueError(
+                "preprocessing_version must be a non-empty string"
+            )
+
         if not (0 < self.signal_scale < float("inf")):
             raise ValueError("signal_scale must be positive and finite")
 

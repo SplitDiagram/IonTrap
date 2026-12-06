@@ -41,8 +41,8 @@ class ImageFrame:
         if not np.isfinite(self.pixels).all():
             raise ValueError("Image contains non-finite pixel values")
 
-        if not self.source_id:
-            raise ValueError("source_id cannot be empty")
+        if not isinstance(self.source_id, str) or not self.source_id:
+            raise ValueError("source_id must be a non-empty string")
 
     @property
     def height(self) -> int:

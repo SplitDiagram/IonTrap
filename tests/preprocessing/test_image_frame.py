@@ -92,5 +92,5 @@ def test_rejects_non_finite_pixels(value, shape):
 
 
 def test_rejects_empty_source_id():
-    with pytest.raises(ValueError, match="source_id cannot be empty"):
+    with pytest.raises(ValueError, match="source_id"):
         ImageFrame(np.zeros((2, 3)), "")
