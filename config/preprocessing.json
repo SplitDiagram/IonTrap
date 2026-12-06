@@ -1,0 +1,9 @@
+
+{
+  "roi": null, 
+  "output_size": [160, 160],
+  "intensity_mode": "fixed",
+  "black_level": 0.0,
+  "signal_scale": 255.0,
+  "preprocessing_version": "v1"
+}
