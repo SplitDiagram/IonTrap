@@ -108,10 +108,8 @@ class ImagePreprocessor:
         return PreparedImage(
             pixels=formatted,
             source_id=frame.source_id,
-            roi=self.config.roi,
-            preprocessing_version=(
-                self.config.preprocessing_version
-            ),
+            roi=tuple(self.config.roi) if self.config.roi is not None else None,
+            preprocessing_version=self.config.preprocessing_version,
             quality_flags=[],
         )
 
