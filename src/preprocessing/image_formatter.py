@@ -33,6 +33,15 @@ class ImageFormatter:
 
         self._validate_input(pixels, output_size)
 
+        # Reject values that cannot be represented as float32.
+        # This prevents silent overflow during image conversion.
+        float32_max = np.finfo(np.float32).max
+
+        if np.any(pixels > float32_max) or np.any(pixels < -float32_max):
+            raise ValueError(
+                "Image contains intensities outside the float32 range"
+            )
+
         height, width = pixels.shape
         target_width, target_height = output_size
 
