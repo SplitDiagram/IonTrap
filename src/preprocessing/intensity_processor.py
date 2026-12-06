@@ -40,9 +40,14 @@ class IntensityProcessor:
         if pixels.size == 0:
             raise ValueError("Image cannot be empty")
 
-        if not np.issubdtype(pixels.dtype, np.number):
-            raise TypeError("Image pixels must be numeric")
-
+        if not (
+            np.issubdtype(pixels.dtype, np.integer)
+            or np.issubdtype(pixels.dtype, np.floating)
+        ):
+            raise TypeError(
+                "Image pixels must contain real numeric values "
+                "(integer or floating-point)"
+            )
         if not np.isfinite(pixels).all():
             raise ValueError("Image contains non-finite values")
 
@@ -98,24 +103,36 @@ class IntensityProcessor:
         if pixels.size == 0:
             raise ValueError("Image cannot be empty")
 
-        if not np.issubdtype(pixels.dtype, np.number):
-            raise TypeError("Image pixels must be numeric")
+        if not (
+            np.issubdtype(pixels.dtype, np.integer)
+            or np.issubdtype(pixels.dtype, np.floating)
+        ):
+            raise TypeError(
+                "Image pixels must contain real numeric values "
+                "(integer or floating-point)"
+            )
 
         if not np.isfinite(pixels).all():
             raise ValueError("Image contains non-finite values")
 
         config.validate()
 
-        image = pixels.astype(np.float32, copy=True)
-
+        # No normalisation: retain original numerical values
+        # while converting to float32.
         if config.intensity_mode == "none":
-            return image
+            return pixels.astype(np.float32, copy=True)
+
+        # Use float64 for intermediate arithmetic to avoid
+        # overflow/underflow with extreme configuration values.
+        image = pixels.astype(np.float64, copy=True)
 
         image = (
             image - config.black_level
         ) / config.signal_scale
 
+        # Final classifier representation is float32.
         return np.clip(image, 0.0, 1.0).astype(np.float32)
+    
 
     def process(
         self,
