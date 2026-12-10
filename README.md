@@ -1,803 +1,215 @@
-# Part A — Classical Ion Image Classification System
-## Software Architecture and Implementation Guide (V1)
+These are two really important architecture questions, especially your observation that **multiple ions tend to form a diagonal line**. That gives us useful knowledge about the physical experiment that we can incorporate into our computer vision.
 
-### 1. Project objective
+And you're right about LoG: **we shouldn't automatically apply Gaussian smoothing before every algorithm**, because some algorithms already perform their own smoothing.
 
-The purpose of this subsystem is to analyse fluorescence images of a strontium-ion trap and classify the observed ion population into four categories:
+I'd make two small refinements to our architecture before we start implementing it.
 
-- **NONE:** No detectable ion fluorescence.
-- **SINGLE:** One distinguishable trapped ion (our target state).
-- **MULTIPLE:** Multiple distinguishable ions.
-- **CLOUD:** An extended or unresolved ion population.
+## **1. How do we determine parameters like&#x20;**`threshold_k`**&#x20;and&#x20;**`min_peak_prominence`**?**
 
-A fifth outcome, **UNCERTAIN**, allows the system to avoid making unreliable classifications when the image quality is poor or the evidence is ambiguous.
+There are actually two different kinds of parameters in our system.
 
-This system builds directly on our completed preprocessing pipeline:
+| Type                            | Examples                                             | How they're determined                                                                 |
+| ------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| **Image-processing parameters** | `gaussian_sigma`, `threshold_k`, `min_peak_distance` | Initially informed by image characteristics, then tuned using labelled validation data |
+| **Learned model parameters**    | Random Forest decision boundaries, CNN weights       | Automatically learned during model training                                            |
 
-```text
-ImageFrame
-    |
-    v
-ImagePreprocessor
-    |
-    v
-PreparedImage (160 × 160, float32)
-    |
-    v
-ImageFeatureExtractor
-    |
-    v
-ImageFeatures (evidence vector)
-    |
-    +----> RuleBasedIonClassifier
-    |
-    +----> RandomForestIonClassifier (later)
-                  |
-                  v
-           ClassificationResult
-```
+However, image-processing parameters **can also be optimised automatically**. They don't have to remain manually selected.
 
-The aim is to build a **hybrid classical computer-vision system** that uses multiple complementary techniques to extract meaningful image measurements.
+### **Example:&#x20;**`threshold_k`
 
-Rather than simply counting bright pixels, we'll combine background estimation, Gaussian smoothing, thresholding, connected-component analysis, local peak detection, blob detection and optional Gaussian fitting.
+Remember that our background-derived threshold is:
 
-The resulting measurements will support both manually configured classification rules and future machine-learning models.
+\\[ T=B+k\sigma \\]
 
----
+Where \\(B\\) is the estimated background, \\(\sigma\\) is estimated background noise, and \\(k\\) determines how sensitive our detector is.
 
-# 2. Feature extraction subsystem
+Suppose two images have different background conditions:
 
-This is the first part we'll implement.
+|                      | Image A | Image B |
+| -------------------- | ------- | ------- |
+| Background level     | 0.10    | 0.35    |
+| Estimated noise      | 0.02    | 0.05    |
+| `threshold_k`        | 4       | 4       |
+| Calculated threshold | 0.18    | 0.55    |
 
-Its responsibility is to transform a `PreparedImage` into a structured set of measurements.
+Notice something:
 
-It does **not** decide whether the image contains one ion, multiple ions or a cloud. That decision belongs to the classifier.
+**We keep&#x20;**`threshold_k = 4`**&#x20;the same, but the actual brightness threshold changes automatically for each image.**
 
-## Class 1 — `FeatureExtractionConfig`
+That's why background-relative thresholds can generalise better than using one fixed pixel value, such as `threshold = 0.5`.
 
-**File:** `src/classification_system/feature_extraction_config.py`
+But we still have to determine whether `k = 4` is appropriate.
 
-**Responsibility:** Stores all adjustable parameters controlling the image-analysis techniques.
+### **How I'd actually tune these values**
 
-Instead of hardcoding smoothing strengths, thresholds or blob sizes, we'll define them in one configuration object, loaded from JSON.
+Once we have a labelled dataset, we'll use a simple validation experiment.
 
-### Important attributes
+Illustrative parameter tuning
 
-| Attribute | Type | Purpose |
-|---|---|---|
-| `gaussian_sigma` | `float` | Controls the strength of Gaussian smoothing, measured in pixels. |
-| `background_method` | `str` | Initially `"median_mad"` for robust background estimation. |
-| `threshold_k` | `float` | Sets how far above estimated background noise a pixel must be to count as significant. |
-| `min_region_area` | `int` | Minimum connected-component area, in pixels, to consider a region significant. |
-| `min_peak_distance` | `int` | Minimum permitted separation between local peaks, in pixels. |
-| `min_peak_prominence` | `float` | Minimum prominence needed for a peak to qualify. |
-| `blob_min_sigma` | `float` | Smallest Gaussian scale searched by the LoG blob detector. |
-| `blob_max_sigma` | `float` | Largest Gaussian scale searched by the LoG blob detector. |
-| `enable_blob_detection` | `bool` | Enables/disables LoG blob detection. |
-| `enable_gaussian_fit` | `bool` | Enables/disables optional 2D Gaussian fitting. |
+Detection performance versus threshold multiplier
 
-These parameters will initially be selected experimentally using our processed images. They are **not universal constants** for strontium-ion images.
+Hypothetical results, not DSTG measurements
 
-### Methods
+Ion detection recallDetection precision
 
-`validate() -> None`
+0%25%50%75%100%23456
 
-Checks that parameters are valid. For example, `gaussian_sigma >= 0`, `threshold_k > 0`, `min_region_area > 0`, and `blob_max_sigma >= blob_min_sigma`.
+Lower thresholds may detect faint ions but also detect more background noise. Higher thresholds can suppress false detections while missing weak signals.
 
-`from_json(path: str | Path) -> FeatureExtractionConfig`
+We could test several values of `threshold_k`, `gaussian_sigma`, `min_peak_distance`, and other parameters against labelled images.
 
-Loads configuration settings from `config/feature_extraction.json`.
+Then choose the combination that gives the best validation performance, with special attention to avoiding false SINGLE predictions.
 
-### Design notes
+This is called **hyperparameter optimisation**.
 
-- Use a Python `@dataclass`, similar to `PreprocessingConfig`.
-- All image-analysis methods should use the same configuration for one extraction.
-- The configuration must be saved or versioned alongside extracted features and trained models.
-- We should be able to turn techniques on and off without changing production code.
+We can start with a small grid search or random search using scikit-learn or our own experiment script.
 
-**Concepts to understand:** Gaussian smoothing, background-derived thresholds, peak prominence, LoG detection and parameter tuning.
+Importantly, we don't manually tune parameters on the final test set. We tune on training/validation data and reserve independent experimental runs for final evaluation.
 
----
+### **What about&#x20;**`min_peak_prominence`**?**
 
-## Class 2 — `BackgroundEstimator`
+This measures how much a peak stands out from its surrounding signal.
 
-**File:** `src/classification_system/background_estimator.py`
-
-**Responsibility:** Estimates the normal background brightness and noise level of the fluorescence image.
-
-### Why do we need it?
-
-Real ion images contain camera noise, scattered laser light and uneven illumination.
-
-A bright pixel is only meaningful relative to its surrounding background.
-
-For example, a pixel intensity of 0.5 might be highly significant in an image with background intensity 0.05, but much less significant in an image with background intensity 0.45.
-
-### Main method
-
-`estimate(image: np.ndarray, config: FeatureExtractionConfig) -> BackgroundStats`
-
-**Input:** A 2D `float32` image containing the prepared trap ROI, plus the feature-extraction configuration.
-
-**Output:** A `BackgroundStats` data structure containing numerical estimates.
-
-### Output structure — `BackgroundStats`
-
-```python
-@dataclass
-class BackgroundStats:
-    level: float
-    noise: float
-```
-
-- `level`: Estimated background intensity.
-- `noise`: Estimated background variation.
-
-### Initial algorithm
-
-We'll begin with:
-
-- **Median:** Estimates typical image brightness.
-- **Median absolute deviation (MAD):** Provides a robust estimate of background variation.
-
-A common robust noise estimate is:
-
-```python
-noise = 1.4826 * median(
-    abs(image - median(image))
-)
-```
-
-The factor 1.4826 makes the MAD comparable to standard deviation for normally distributed data.
-
-### Design notes
-
-- No image modifications should occur.
-- Return measurements, not a class prediction.
-- A broad ion cloud might affect the background estimate because it occupies much of the image.
-- We may later add spatial background estimation or background-reference frames.
-
-**Concepts to understand:** Mean, median, MAD, noise distributions and signal-to-noise ratio.
-
----
-
-## Class 3 — `RegionAnalyzer`
-
-**File:** `src/classification_system/region_analyzer.py`
-
-**Responsibility:** Detects and measures bright connected regions within the image.
-
-### How it works
-
-First, we use the background estimate to calculate a threshold:
-
-```python
-threshold = background.level + config.threshold_k * background.noise
-```
-
-Pixels brighter than this threshold are selected.
-
-The result is a **binary mask**, containing 0 for background and 1 for candidate fluorescence.
-
-We then perform connected-component analysis to identify groups of neighbouring selected pixels.
-
-### Main method
-
-`analyze(image: np.ndarray, background: BackgroundStats, config: FeatureExtractionConfig) -> RegionStats`
-
-**Inputs:**
-
-- `image`: The smoothed or otherwise selected analysis image.
-- `background`: Measurements produced by `BackgroundEstimator`.
-- `config`: Threshold and component-size settings.
-
-**Output:** `RegionStats`.
-
-### Output structure — `RegionStats`
-
-```python
-@dataclass
-class RegionStats:
-    region_count: int
-    largest_region_area: int
-    total_bright_area: int
-    total_signal: float
-```
-
-- `region_count`: Number of accepted connected bright regions.
-- `largest_region_area`: Pixel area of the largest region.
-- `total_bright_area`: Total pixel area across accepted regions.
-- `total_signal`: Sum of background-corrected intensities over the accepted regions.
-
-### Internal processing
-
-```text
-Image
-  |
-  v
-Background-derived threshold
-  |
-  v
-Binary mask
-  |
-  v
-Connected components
-  |
-  v
-Filter tiny components
-  |
-  v
-RegionStats
-```
-
-### Design notes
-
-- We should initially use 8-connected pixel neighbourhoods, making diagonal connections count.
-- Region sizes depend on image scaling and therefore on our preprocessing configuration.
-- Multiple overlapping ions may form one connected region.
-- Thresholding alone cannot reliably distinguish SINGLE from CLOUD.
-
-For debugging, retain the binary mask and component labels through an optional diagnostic output. These are useful for visualising what the algorithm detected.
-
-**Concepts to understand:** Thresholding, binary masks, connected-component labelling, component area and region properties.
-
----
-
-## Class 4 — `SpotAnalyzer`
-
-**File:** `src/classification_system/spot_analyzer.py`
-
-**Responsibility:** Detects local ion-like spots and measures their positions, strengths and shapes.
-
-This is where most of our **peak detection, blob detection and Gaussian fitting** will happen.
-
-Rather than creating a separate class for every technique, we'll group these related operations together and keep them as separate internal methods.
-
-### Why do we need it?
-
-Connected-component detection might identify one large bright region containing two overlapping ions.
-
-Peak detection may reveal two separate intensity maxima within that same region.
-
-Blob detection can identify candidate ion spots at different spatial scales.
-
-Gaussian fitting can then provide additional information about a candidate spot's shape.
-
-### Main method
-
-`analyze(image: np.ndarray, background: BackgroundStats, config: FeatureExtractionConfig) -> SpotStats`
-
-**Inputs:** The analysis image, estimated background statistics, and configuration.
-
-**Output:** `SpotStats`.
-
-### Output structure — `SpotStats`
-
-```python
-@dataclass
-class SpotStats:
-    peak_count: int
-    max_peak_prominence: float
-    blob_count: int
-    largest_blob_sigma: float
-    spot_width: float | None
-    gaussian_fit_error: float | None
-```
-
-### Internal methods
-
-**A. Local peak detection**
-
-`_detect_peaks(image, config)`
-
-Finds local intensity maxima using neighbourhood-based detection.
-
-Parameters include minimum peak separation and a background-derived significance criterion.
-
-A simple 2D peak detector may use `skimage.feature.peak_local_max`.
-
-**B. Blob detection**
-
-`_detect_blobs(image, config)`
-
-Uses a Laplacian of Gaussian detector (`skimage.feature.blob_log`) to find bright structures at different sizes.
-
-It returns candidate positions and characteristic scales.
-
-We can disable this technique through configuration for comparison experiments.
-
-**C. Gaussian fitting**
-
-`_fit_gaussian(image, candidate)`
-
-Optionally fits a 2D Gaussian to a selected spot.
-
-A basic Gaussian model estimates:
-
-- Centre position.
-- Amplitude.
-- Width along x and y.
-- Background offset.
-- Residual fitting error.
-
-This is especially useful when evaluating whether a spot resembles the expected single-ion point-spread function.
-
-We do not need to implement Gaussian fitting immediately if peak and blob detection already provide useful measurements.
-
-### Design notes
-
-- Use a lightly smoothed copy for candidate detection.
-- Where possible, estimate actual brightness using the unsmoothed input to avoid smoothing-induced intensity changes.
-- Two close ions may appear as one blob, so compare local peak count with blob count.
-- Clouds may create many irregular peaks; not every peak is necessarily an individual ion.
-- Gaussian fitting can fail or be inappropriate for irregular regions. Use `None` for unavailable features rather than inventing values.
-- Peak prominence is straightforward in a 1D intensity profile; for 2D images, we must define the measurement clearly, for example by using a defined local-background comparison or extracting calibrated 1D profiles.
-
-**Concepts to understand:** Local maxima, peak prominence, Laplacian of Gaussian, point-spread functions and 2D Gaussian fitting.
-
----
-
-## Class 5 — `ImageFeatures`
-
-**File:** `src/classification_system/image_features.py`
-
-**Responsibility:** Stores all extracted measurements as one consistent, structured evidence vector.
-
-This is one of the most important data structures in the system.
-
-### Why do we need it?
-
-We want our classical rule-based classifier and future Random Forest to use the same information.
-
-For example, an image may produce:
-
-```python
-ImageFeatures(
-    source_id="frame_001",
-    background_level=0.08,
-    background_noise=0.02,
-    signal_to_noise=12.5,
-    region_count=1,
-    largest_region_area=94,
-    total_bright_area=125,
-    total_signal=54.2,
-    peak_count=2,
-    max_peak_prominence=0.67,
-    blob_count=2,
-    largest_blob_sigma=3.8,
-    spot_width=5.2,
-    gaussian_fit_error=0.12,
-    quality_flags=[]
-)
-```
-
-These are fictional values.
-
-Notice that `region_count=1` but `peak_count=2`. This could indicate two overlapping fluorescent spots within one connected region.
-
-### Attributes
-
-The `ImageFeatures` dataclass combines measurements from:
-
-- `BackgroundStats`
-- `RegionStats`
-- `SpotStats`
-
-It also stores:
-
-- `source_id: str`: Links to the original `ImageFrame`.
-- `quality_flags: list[str]`: Records unreliable or unusual image conditions.
-- `feature_version: str`: Identifies the feature definitions and extraction settings.
-
-### Important methods
-
-`to_vector() -> np.ndarray`
-
-Converts the selected numerical measurements into a fixed-order vector for future machine-learning models.
-
-Example:
-
-```python
-[0.08, 0.02, 12.5, 1, 94, 125, 54.2, 2, 0.67, 2, 3.8, 5.2, 0.12]
-```
-
-`to_dict() -> dict`
-
-Provides a readable representation for diagnostic tools, logs and CSV export.
-
-### Design notes
-
-- Keep feature ordering stable for machine-learning models.
-- Explicitly handle missing optional features.
-- Do not include the human label inside `ImageFeatures`.
-- Feature values should be deterministic for a given image and configuration.
-- Later, we'll compare which features are most useful for distinguishing the four ion classes.
-
----
-
-## Class 6 — `ImageFeatureExtractor`
-
-**File:** `src/classification_system/image_feature_extractor.py`
-
-**Responsibility:** Coordinates the full feature-extraction pipeline and produces `ImageFeatures`.
-
-This is the equivalent of our existing `ImagePreprocessor`.
-
-It doesn't implement every algorithm itself. Instead, it calls the specialist analysis classes in the correct sequence.
-
-### Attributes
-
-```python
-config: FeatureExtractionConfig
-
-background_estimator: BackgroundEstimator
-
-region_analyzer: RegionAnalyzer
-
-spot_analyzer: SpotAnalyzer
-```
-
-These objects can be created automatically in the constructor or supplied for testing.
-
-### Main method
-
-`extract(image: PreparedImage) -> ImageFeatures`
-
-**Input:** A validated `PreparedImage` from the preprocessing pipeline.
-
-**Output:** A complete `ImageFeatures` object.
-
-### Execution sequence
-
-```text
-PreparedImage
-    |
-    v
-Validate input
-    |
-    v
-Estimate background
-    |
-    v
-Apply Gaussian smoothing
-    |
-    +----------> RegionAnalyzer
-    |                  |
-    +----------> SpotAnalyzer
-                       |
-                       v
-                Combine measurements
-                       |
-                       v
-                 ImageFeatures
-```
-
-### Important implementation detail
-
-Gaussian smoothing belongs here as a **shared preparation step for feature analysis**, rather than being independently applied inside every analyser.
-
-That way, the RegionAnalyzer and SpotAnalyzer can use the same smoothed image, improving consistency.
-
-For V1, smoothing can be implemented using `scipy.ndimage.gaussian_filter`.
-
-We should retain the unsmoothed prepared pixels so selected intensity features can be measured on the original numerical data.
-
-### Design notes
-
-- Validate the feature configuration before extraction.
-- Do not mutate the incoming `PreparedImage`.
-- Maintain deterministic outputs.
-- Preserve intermediate masks, smoothed images and candidate positions for diagnostic visualisation.
-- If an optional technique fails, record that condition rather than silently replacing the result with false measurements.
-- Initially assume an already-cropped, standardised grayscale image, while remembering that padding can affect background and region measurements.
-
----
-
-# 3. Classification subsystem
-
-Once feature extraction is working and producing meaningful evidence vectors, we'll implement the classifier classes.
-
-## Class 7 — `IonClassifier` (abstract interface)
-
-**File:** `src/classification_system/ion_classifier.py`
-
-**Responsibility:** Defines the common interface that all feature-based ion classifiers must implement.
-
-### Main method
-
-`predict(features: ImageFeatures) -> ClassificationResult`
-
-The classifier receives extracted measurements rather than a raw image.
-
-### Why use an abstract class?
-
-It means our application can use interchangeable classifiers.
+Rather than requiring every peak to exceed a fixed intensity of, say, 0.3, we could express its required strength relative to background noise.
 
 For example:
 
-```python
-features = extractor.extract(prepared_image)
+\\[ P\_{\min}=k_p\sigma \\]
 
-result = classifier.predict(features)
+This gives the algorithm some ability to adapt to different noise levels.
+
+But peak prominence depends on how we define it in 2D. We'd need to implement a consistent definition and then tune its multiplier.
+
+**The takeaway:** We'll start with physically reasonable defaults, make everything configurable, and later tune them systematically on labelled data. We don't have to guess one perfect value for every image.
+
+## **2. Your observation: multiple ions tend to form a diagonal line**
+
+This is potentially very useful.
+
+If the trap confines multiple ions along a preferred axis, the fluorescent spots may form a roughly straight line rather than appearing randomly throughout the image.
+
+Illustrative multiple-ion fluorescence geometry
+
+Synthetic example of a diagonal ion chain. Actual alignment and spacing depend on the trap and imaging geometry.
+
+This means we can potentially add **geometric evidence** to our feature vector.
+
+For example:
+
+- How many bright peaks are detected?
+- Are their centres approximately collinear?
+- Do they lie along the expected trap axis?
+- How far apart are neighbouring peaks?
+- How far does the fluorescent region extend along that axis?
+
+These features might help distinguish MULTIPLE from random scattered light.
+
+### **Should this go in&#x20;**`RegionAnalyzer`**?**
+
+I would keep the responsibilities slightly different:
+
+`RegionAnalyzer` detects connected bright regions and measures their area, extent and shape.
+
+`SpotAnalyzer` identifies individual peak/blob centres and can analyse whether those centres form a line.
+
+That makes more sense because peak positions are the evidence needed to determine alignment.
+
+A region might be diagonal simply because of scattered light, but several compact peaks aligned along the known trap axis are stronger evidence of a multiple-ion chain.
+
+### **A useful future technique: image projection**
+
+Once we know the trap's typical diagonal direction, we could rotate a *copy* of the image so the chain becomes approximately horizontal, then sum pixel intensities perpendicular to the chain.
+
+This produces a one-dimensional intensity profile.
+
+Instead of finding peaks across the whole 2D image, we're finding peaks along the trap axis.
+
+That can make closely spaced ions easier to analyse.
+
+I wouldn't implement this immediately, but I would allow for an optional `trap_axis_angle` in the feature-extraction configuration later.
+
+## **3. You're correct about LoG and Gaussian smoothing**
+
+This is an important distinction. Our earlier pipeline diagram was a little too simplistic because it implied every detector receives the same smoothed image.
+
+Different algorithms should receive the image representation that suits them.
+
+### **Why?**
+
+**Gaussian smoothing** uses a Gaussian filter to reduce high-frequency noise.
+
+**Laplacian of Gaussian (LoG)** first smooths the image with a Gaussian at a particular scale and then applies the Laplacian operator to identify spot-like structures.
+
+So if we heavily smooth the image first and then run LoG, we're effectively smoothing twice. That could cause closely spaced ions to merge.
+
+Our revised flow should look like this:
+
+\#chatgpt-mermaid-\_r_74i\_{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;fill:rgb(13, 13, 13);}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#chatgpt-mermaid-\_r_74i\_ .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_74i\_ .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#chatgpt-mermaid-\_r_74i\_ .error-icon{fill:rgb(243, 243, 243);}#chatgpt-mermaid-\_r_74i\_ .error-text{fill:rgb(13, 13, 13);stroke:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ .edge-thickness-normal{stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .edge-thickness-thick{stroke-width:3.5px;}#chatgpt-mermaid-\_r_74i\_ .edge-pattern-solid{stroke-dasharray:0;}#chatgpt-mermaid-\_r_74i\_ .edge-thickness-invisible{stroke-width:0;fill:none;}#chatgpt-mermaid-\_r_74i\_ .edge-pattern-dashed{stroke-dasharray:3;}#chatgpt-mermaid-\_r_74i\_ .edge-pattern-dotted{stroke-dasharray:2;}#chatgpt-mermaid-\_r_74i\_ .marker{fill:rgb(143, 143, 143);stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_74i\_ .marker.cross{stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_74i\_ svg{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:16px;}#chatgpt-mermaid-\_r_74i\_ p{margin:0;}#chatgpt-mermaid-\_r_74i\_ .label{font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ .cluster-label text{fill:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ .cluster-label span{color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ .cluster-label span p{background-color:transparent;}#chatgpt-mermaid-\_r_74i\_ .label text,#chatgpt-mermaid-\_r_74i\_ span{fill:rgb(13, 13, 13);color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ .node rect,#chatgpt-mermaid-\_r_74i\_ .node circle,#chatgpt-mermaid-\_r_74i\_ .node ellipse,#chatgpt-mermaid-\_r_74i\_ .node polygon,#chatgpt-mermaid-\_r_74i\_ .node path{fill:rgb(222, 234, 251);stroke:rgb(83, 154, 248);stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .rough-node .label text,#chatgpt-mermaid-\_r_74i\_ .node .label text,#chatgpt-mermaid-\_r_74i\_ .image-shape .label,#chatgpt-mermaid-\_r_74i\_ .icon-shape .label{text-anchor:middle;}#chatgpt-mermaid-\_r_74i\_ .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .rough-node .label,#chatgpt-mermaid-\_r_74i\_ .node .label,#chatgpt-mermaid-\_r_74i\_ .image-shape .label,#chatgpt-mermaid-\_r_74i\_ .icon-shape .label{text-align:center;}#chatgpt-mermaid-\_r_74i\_ .node.clickable{cursor:pointer;}#chatgpt-mermaid-\_r_74i\_ .root .anchor path{fill:rgb(143, 143, 143)!important;stroke-width:0;stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_74i\_ .arrowheadPath{fill:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_74i\_ .edgePath .path{stroke:rgb(143, 143, 143);stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .flowchart-link{stroke:rgb(143, 143, 143);fill:none;}#chatgpt-mermaid-\_r_74i\_ .edgeLabel{background-color:rgb(252, 252, 252);text-align:center;}#chatgpt-mermaid-\_r_74i\_ .edgeLabel p{background-color:rgb(252, 252, 252);}#chatgpt-mermaid-\_r_74i\_ .edgeLabel rect{opacity:0.5;background-color:rgb(252, 252, 252);fill:rgb(252, 252, 252);}#chatgpt-mermaid-\_r_74i\_ .labelBkg{background-color:rgba(252, 252, 252, 0.5);}#chatgpt-mermaid-\_r_74i\_ .cluster rect{fill:rgb(243, 243, 243);stroke:rgba(0, 0, 0, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .cluster text{fill:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ .cluster span{color:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";font-size:12px;background:rgb(243, 243, 243);border:1px solid rgba(0, 0, 0, 0.1);border-radius:2px;pointer-events:none;z-index:100;}#chatgpt-mermaid-\_r_74i\_ .flowchartTitleText{text-anchor:middle;font-size:18px;fill:rgb(13, 13, 13);}#chatgpt-mermaid-\_r_74i\_ rect.text{fill:none;stroke-width:0;}#chatgpt-mermaid-\_r_74i\_ .icon-shape,#chatgpt-mermaid-\_r_74i\_ .image-shape{background-color:rgb(252, 252, 252);text-align:center;}#chatgpt-mermaid-\_r_74i\_ .icon-shape p,#chatgpt-mermaid-\_r_74i\_ .image-shape p{background-color:rgb(252, 252, 252);padding:2px;}#chatgpt-mermaid-\_r_74i\_ .icon-shape .label rect,#chatgpt-mermaid-\_r_74i\_ .image-shape .label rect{opacity:0.5;background-color:rgb(252, 252, 252);fill:rgb(252, 252, 252);}#chatgpt-mermaid-\_r_74i\_ .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#chatgpt-mermaid-\_r_74i\_ .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#chatgpt-mermaid-\_r_74i\_ .node .neo-node{stroke:rgb(83, 154, 248);}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node rect,#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].cluster rect,#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node polygon{stroke:url(#chatgpt-mermaid-\_r_74i\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].swimlane.cluster rect{filter:none;}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node path{stroke:url(#chatgpt-mermaid-\_r_74i\_-gradient);stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node .neo-line path{stroke:rgb(83, 154, 248);filter:none;}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node circle{stroke:url(#chatgpt-mermaid-\_r_74i\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].node circle .state-start{fill:#000000;}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].icon-shape .icon{fill:url(#chatgpt-mermaid-\_r_74i\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_74i\_ [data-look="neo"].icon-shape .icon-neo path{stroke:url(#chatgpt-mermaid-\_r_74i\_-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#chatgpt-mermaid-\_r_74i\_ .node text{font-size:14px;font-weight:600;letter-spacing:normal;fill:rgb(65, 65, 65);}#chatgpt-mermaid-\_r_74i\_ .edgeLabels text{font-size:13px;font-weight:600;letter-spacing:-0.08px;fill:rgb(65, 65, 65);}#chatgpt-mermaid-\_r_74i\_ .node tspan[font-weight="normal"],#chatgpt-mermaid-\_r_74i\_ .edgeLabels tspan[font-weight="normal"]{font-weight:600;}#chatgpt-mermaid-\_r_74i\_ .edgeLabel .label rect{opacity:1;rx:13px;ry:13px;fill:rgb(252, 252, 252);stroke:rgb(219, 219, 219);stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .node rect,#chatgpt-mermaid-\_r_74i\_ .node circle,#chatgpt-mermaid-\_r_74i\_ .node ellipse,#chatgpt-mermaid-\_r_74i\_ .node polygon,#chatgpt-mermaid-\_r_74i\_ .node path{fill:rgb(243, 243, 243);stroke:rgba(0, 0, 0, 0.1);stroke-width:1px;}#chatgpt-mermaid-\_r_74i\_ .node rect{rx:16px;ry:16px;}#chatgpt-mermaid-\_r_74i\_ .mermaid-decision .label-container{fill:rgb(249, 249, 249);stroke:rgb(219, 219, 219);stroke-dasharray:2,2;}#chatgpt-mermaid-\_r_74i\_ .edgePaths .flowchart-link{stroke:rgb(143, 143, 143);stroke-width:1px;stroke-linecap:round;stroke-linejoin:round;}#chatgpt-mermaid-\_r_74i\_ .marker{fill:rgb(143, 143, 143);stroke:rgb(143, 143, 143);}#chatgpt-mermaid-\_r_74i\_ :root{--mermaid-font-family:-apple-system-body,ui-sans-serif,-apple-system,system-ui,"Segoe UI",Helvetica,"Apple Color Emoji",Arial,sans-serif,"Segoe UI Emoji","Segoe UI Symbol";}PreparedImageBackgroundEstimatorOriginal image copyGaussian smoothingBackground statisticsThreshold + RegionAnalyzerLocal peak detectionLoG blob detectionOptional Gaussian fittingImageFeatures
+
+The original image is preserved. Different analysis techniques use different working representations.
+
+I'd use the following policy initially:
+
+| Technique                 | Image input                                                     |
+| ------------------------- | --------------------------------------------------------------- |
+| Background estimation     | Original prepared image, excluding known padding where possible |
+| Gaussian smoothing        | Original image → separate smoothed copy                         |
+| Thresholding / components | Smoothed copy                                                   |
+| Local peak detection      | Smoothed copy                                                   |
+| LoG blob detection        | Original image or background-corrected unsmoothed image         |
+| Gaussian fitting          | Original unsmoothed pixels around a candidate                   |
+| Brightness measurements   | Original pixels, with background correction where appropriate   |
+
+This is a sensible default, not an absolute rule. We can compare alternatives experimentally.
+
+### **Does this mean we need more classes?**
+
+**No. Our existing architecture is still good.**
+
+We just need `ImageFeatureExtractor` to prepare and pass the right images to the analysis components.
+
+And `SpotAnalyzer` should separate its internal methods:
+
+```
+class SpotAnalyzer:    def detect_peaks(self, smoothed_image, config):        ...    def detect_blobs(self, original_image, config):        ...    def fit_gaussians(self, original_image, candidates, config):        ...
 ```
 
-The caller doesn't need to know whether `classifier` is rule-based or a trained Random Forest.
+Then the coordinator might conceptually do:
 
-### Design notes
-
-Use `ABC` and `@abstractmethod`.
-
-Do not require every classifier to implement training because a rule-based classifier doesn't need conventional fitting. Instead, future trainable implementations can expose `fit()` or a separate training interface.
-
-A CNN that operates directly on image pixels may eventually need a different input adapter, but we don't need to solve that now.
-
----
-
-## Class 8 — `RuleBasedIonClassifier`
-
-**File:** `src/classification_system/rule_based_classifier.py`
-
-**Responsibility:** Converts the evidence vector into an ion-population prediction using configurable rules.
-
-### Attributes
-
-`rules_config`
-
-Stores classification thresholds such as:
-
-- Minimum accepted signal-to-noise ratio.
-- Maximum expected single-ion spot width.
-- Minimum prominence for valid ion-like peaks.
-- Conditions for detecting diffuse cloud fluorescence.
-- Conditions requiring an UNCERTAIN result.
-
-These belong in `config/classification_rules.json`.
-
-### Main method
-
-`predict(features: ImageFeatures) -> ClassificationResult`
-
-### Example decision logic
-
-```python
-if image_quality_is_unreliable:
-    label = "UNCERTAIN"
-
-elif signal_is_below_detection_threshold:
-    label = "NONE"
-
-elif several_distinct_ion_peaks:
-    label = "MULTIPLE"
-
-elif broad_diffuse_fluorescence:
-    label = "CLOUD"
-
-elif one_compact_ion_like_spot:
-    label = "SINGLE"
-
-else:
-    label = "UNCERTAIN"
+```
+original = prepared_image.pixelsbackground = background_estimator.estimate(original)smoothed = gaussian_filter(    original,    sigma=config.gaussian_sigma)regions = region_analyzer.analyze(    smoothed, background, config)spots = spot_analyzer.analyze(    original_image=original,    smoothed_image=smoothed,    background=background,    config=config)features = combine_features(    background, regions, spots)
 ```
 
-This is conceptual logic. The real thresholds and decision order must be chosen from experimentally validated image characteristics.
+We don't need to change all our UML relationships; just clarify the inputs to `SpotAnalyzer`.
 
-### Design notes
+## **4. Two changes I'd make to our architecture before coding**
 
-- Classification rules must remain separate from feature extraction.
-- We should be able to modify classification thresholds without recalculating all image features.
-- Conflicting evidence should result in uncertainty rather than an unsupported confident prediction.
-- A false SINGLE result is particularly important because Part B may use it to initiate clock handover.
+**Change 1 — Configurable and eventually tunable parameters**
 
----
+Keep `FeatureExtractionConfig` as planned, but design it so a future experiment runner can systematically evaluate different settings.
 
-## Class 9 — `ClassificationResult`
+We can start with rough values, compare intermediate visual outputs and later optimise them using labelled validation data.
 
-**File:** `src/classification_system/classification_result.py`
+**Change 2 — Separate original and smoothed analysis images**
 
-**Responsibility:** Represents the outcome of classification.
+`ImageFeatureExtractor` should preserve the original, generate a smoothed working copy, and explicitly choose which representation each algorithm receives.
 
-### Attributes
+We should also keep the eventual trap-axis alignment analysis inside `SpotAnalyzer`, rather than adding a new class now.
 
-```python
-label: IonClass
-source_id: str
-model_name: str
-reason: str
-scores: dict | None
-```
+One additional consideration: a consistent `threshold_k` doesn't guarantee consistent behaviour if the background estimator is unreliable. For example, a large cloud covering most of the ROI could push the estimated background upward and hide itself. We'll specifically test that case rather than relying only on parameter tuning.
 
-`IonClass` is an enum with:
+## **5. What this means for the Random Forest**
 
-- `NONE`
-- `SINGLE`
-- `MULTIPLE`
-- `CLOUD`
-- `UNCERTAIN`
+Your future Random Forest can learn how to combine the measurements:
 
-`scores` is optional because a rule-based classifier doesn't automatically produce calibrated probabilities.
+\\[ \mathbf{x}= [\text{peak count},\text{region area},\text{blob count},\text{SNR},\ldots] \\]
 
-### Design notes
+But it does **not automatically optimise the earlier feature-extraction parameters**.
 
-- Keep this separate from `ImageFeatures`.
-- The result describes the prediction, not the underlying image measurements.
-- We can later include model version, threshold configuration and diagnostic identifiers.
-- Part B will consume this structure when making autonomous decisions.
+Those belong to the image-processing pipeline.
 
----
+Eventually we can jointly compare preprocessing parameter configurations and Random Forest hyperparameters using appropriate cross-validation, but initially I'd keep these two problems separate. It will make failures easier to diagnose with your limited dataset.
 
-# 4. Future extension — Random Forest
+**My recommendation:** keep the class architecture we designed, update `SpotAnalyzer` to accept both original and smoothed images, and add alignment/spacing measurements as optional future features. Then start implementing `FeatureExtractionConfig` and the evidence data structures.
 
-## Class 10 — `RandomForestIonClassifier` (later)
-
-**File:** `src/classification_system/random_forest_classifier.py`
-
-This is not required for the first working classical classifier.
-
-**Responsibility:** Learns relationships between evidence-vector features and human-labelled image classes.
-
-### Methods
-
-`fit(X: np.ndarray, y: np.ndarray) -> None`
-
-Trains a scikit-learn Random Forest using numerical feature vectors and verified labels.
-
-`predict(features: ImageFeatures) -> ClassificationResult`
-
-Predicts the ion class from the same evidence-vector structure used by the rule-based classifier.
-
-`save(path) -> None`
-
-Saves the trained model and relevant feature schema.
-
-`load(path)`
-
-Restores a trained model for inference.
-
-### Key design requirement
-
-The Random Forest must receive **exactly the same feature definitions, ordering and preprocessing configuration** during training and deployment.
-
-Optional missing values must be handled consistently, for example using a fitted imputation strategy, rather than silently substituting arbitrary zeros.
-
-We'll train and compare it once we have enough labelled, independent experimental data.
-
----
-
-# 5. Class relationships
-
-The main relationships are:
-
-| Relationship | Type | Explanation |
-|---|---|---|
-| `ImageFeatureExtractor` → `FeatureExtractionConfig` | Association | Uses a validated set of analysis parameters |
-| `ImageFeatureExtractor` → `BackgroundEstimator` | Composition | Owns or coordinates background estimation |
-| `ImageFeatureExtractor` → `RegionAnalyzer` | Composition | Coordinates region measurements |
-| `ImageFeatureExtractor` → `SpotAnalyzer` | Composition | Coordinates peak, blob and Gaussian measurements |
-| `ImageFeatureExtractor` → `ImageFeatures` | Dependency | Creates the final evidence vector |
-| `IonClassifier` → `RuleBasedIonClassifier` | Inheritance | Rule-based classifier implements the abstract interface |
-| `IonClassifier` → `RandomForestIonClassifier` | Inheritance | Future trained classifier implements the same interface |
-| Classifiers → `ClassificationResult` | Dependency | Produce a standard prediction result |
-
-The small `BackgroundStats`, `RegionStats` and `SpotStats` data structures can all live inside `image_features.py`. They do not require individual source files.
-
----
-
-# 6. Repository structure
-
-```text
-IonTrapSystem/
-├── src/
-│   ├── preprocessing/
-│   │   └── ... existing classes ...
-│   │
-│   └── classification_system/
-│       ├── __init__.py
-│       ├── feature_extraction_config.py
-│       ├── background_estimator.py
-│       ├── region_analyzer.py
-│       ├── spot_analyzer.py
-│       ├── image_features.py
-│       ├── image_feature_extractor.py
-│       ├── ion_classifier.py
-│       ├── rule_based_classifier.py
-│       ├── classification_result.py
-│       └── random_forest_classifier.py  # Later
-│
-├── config/
-│   ├── preprocessing.json
-│   ├── feature_extraction.json
-│   └── classification_rules.json
-│
-├── scripts/
-│   ├── test_image.py
-│   └── inspect_features.py
-│
-└── tests/
-    ├── preprocessing/
-    └── classification_system/
-```
-
-We will retain our existing `src.preprocessing` imports and use `src.classification_system` for the new subsystem.
-
-We'll also need to add SciPy and scikit-image to our project dependencies once we implement Gaussian smoothing, region measurements and blob detection.
-
----
-
-# 7. Practical development notes
-
-### Testing without real ion images
-
-Codex can create synthetic NumPy arrays to test individual algorithms:
-
-- Uniform noisy background.
-- One compact Gaussian spot.
-- Two or more separated spots.
-- Two overlapping spots.
-- Broad diffuse fluorescence.
-- Strong background variation.
-- Saturated or low-quality images.
-
-These tests verify that algorithms behave correctly, but they do not establish real-world ion-classification accuracy.
-
-### Debugging and visual inspection
-
-We'll build `scripts/inspect_features.py` to display:
-
-1. Prepared image.
-2. Estimated/smoothed background view.
-3. Smoothed image.
-4. Threshold mask.
-5. Detected connected regions.
-6. Detected peaks and blobs.
-7. Evidence-vector measurements and eventual predicted class.
-
-This will be essential for learning how the techniques respond to your actual DSTG images.
-
-### Comparing feature-extraction techniques
-
-We'll vary configurations to compare:
-
-- Thresholding and connected components alone.
-- Gaussian smoothing plus connected components.
-- Peak detection.
-- Blob detection.
-- Combined hybrid features.
-- Optional Gaussian fitting.
-
-This allows us to determine whether each technique actually contributes useful information.
-
-### Scientific limitations to remember
-
-A visible bright spot does not always correspond to exactly one trapped ion. Overlapping ions, reflections, defocus and camera saturation may create ambiguous appearances.
-
-Similarly, a low-fluorescence image does not always mean the trap is empty.
-
-Image quality and experimental state must remain distinct from the inferred ion population.
-
-For Part B, uncertain or low-quality observations should trigger further verification or operator review rather than uncontrolled trap operations.
-
----
-
-# 8. Implementation order
-
-We'll implement and test the system incrementally, just as we did with preprocessing.
-
-| Step | What we implement |
-|---|---|
-| 1 | `FeatureExtractionConfig`, `ImageFeatures` and supporting stats dataclasses |
-| 2 | `BackgroundEstimator` |
-| 3 | `RegionAnalyzer` |
-| 4 | `SpotAnalyzer` — initially peaks and blobs, then optional Gaussian fitting |
-| 5 | `ImageFeatureExtractor` coordinator |
-| 6 | `inspect_features.py` diagnostic script |
-| 7 | `IonClassifier` and `ClassificationResult` |
-| 8 | `RuleBasedIonClassifier` |
-| 9 | `RandomForestIonClassifier` when sufficient labelled data is available |
-
-Each production class will have its own pytest tests using synthetic data. We'll continue using Codex for test generation and review, without allowing it to change production code automatically.
-
-**The first major milestone is not classification accuracy. It is reliable and interpretable feature extraction.**
-
-Once we can take a real `PreparedImage` and produce numerical measurements, diagnostic plots and a consistent `ImageFeatures` vector, we'll be able to understand how different ion configurations appear mathematically.
-
-Only then will we make the classification rules and train models using the extracted evidence.
+That gives us a flexible pipeline without complicating the architecture before we've seen enough actual DSTG images.
