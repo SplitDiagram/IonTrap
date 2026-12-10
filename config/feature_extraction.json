@@ -1,0 +1,14 @@
+
+{
+  "background_method": "median_mad",
+  "gaussian_sigma": 1.0,
+  "threshold_k": 4.0,
+  "min_region_area": 3,
+  "min_peak_distance": 4,
+  "min_peak_prominence": 0.05,
+  "blob_min_sigma": 1.0,
+  "blob_max_sigma": 8.0,
+  "enable_blob_detection": true,
+  "enable_gaussian_fit": false,
+  "feature_version": "v1"
+}
