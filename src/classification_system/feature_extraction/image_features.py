@@ -271,7 +271,7 @@ class ImageFeatures:
         """
 
         data = self.to_dict()
-        float32_max = np.finfo(np.float32).max
+        float32_max = float(np.finfo(np.float32).max)
 
         values = []
 
