@@ -84,6 +84,18 @@ class RegionStats:
                 "largest_region_area must be positive when regions exist"
             )
 
+        if self.region_count > 0:
+            minimum_total_area = (
+                self.largest_region_area
+                + self.region_count - 1
+            )
+
+            if self.total_bright_area < minimum_total_area:
+                raise ValueError(
+                    "total_bright_area is too small "
+                    "for the number of regions"
+                )
+
 
 @dataclass
 class SpotStats:
@@ -143,6 +155,10 @@ class SpotStats:
                 "largest_blob_sigma must be zero when no blobs exist"
             )
 
+        if self.blob_count > 0 and self.largest_blob_sigma <= 0:
+            raise ValueError(
+                "largest_blob_sigma must be positive when blobs exist"
+            )
 
 @dataclass
 class ImageFeatures:
@@ -248,19 +264,29 @@ class ImageFeatures:
 
     def to_vector(self) -> np.ndarray:
         """
-        Convert numerical features into a fixed-order float32 vector.
+        Export features in a fixed order as float32.
 
-        Optional None values become np.nan.
-
-        The future ML training pipeline must handle missing values
-        consistently, for example with a fitted imputer.
+        Missing optional features become NaN.
+        Rejects values that would overflow float32.
         """
 
         data = self.to_dict()
+        float32_max = np.finfo(np.float32).max
 
-        values = [
-            np.nan if data[name] is None else data[name]
-            for name in self.FEATURE_NAMES
-        ]
+        values = []
+
+        for name in self.FEATURE_NAMES:
+            value = data[name]
+
+            if value is None:
+                values.append(np.nan)
+                continue
+
+            if abs(value) > float32_max:
+                raise ValueError(
+                    f"{name} exceeds the float32 range"
+                )
+
+            values.append(value)
 
         return np.asarray(values, dtype=np.float32)
