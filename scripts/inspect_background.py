@@ -47,6 +47,11 @@ def load_pixels(path, roi=None, preprocessing_config=None):
     if preprocessing_config is None and frame.pixels.dtype != np.uint8:
         # Never silently apply the historical 8-bit scale to a 16-bit TIFF.
         config = replace(config, intensity_mode="none")
+    return prepare_image_pixels(frame, config, roi)
+
+
+def prepare_image_pixels(frame, config, roi=None):
+    """Shared grayscale/crop/scaling path; no resizing or smoothing."""
     selected_roi = tuple(roi) if roi is not None else config.roi
     processor = IntensityProcessor()
     grayscale = processor.to_grayscale(frame.pixels)
@@ -75,8 +80,8 @@ def diagnostic_measurements(pixels, config):
     return stats, threshold, deviation, mask, percentage
 
 
-def save_comparison(pixels, stats, threshold, deviation, mask, source, units, threshold_k, show=False):
-    """Save a four-panel figure under diagnostics, using a new filename each time."""
+def get_pyplot(show=False):
+    """Load plotting lazily, using a headless backend unless display is requested."""
     try:
         import matplotlib
         if not show:
@@ -87,6 +92,12 @@ def save_comparison(pixels, stats, threshold, deviation, mask, source, units, th
             "Matplotlib is required for diagnostics; make the requirements.txt dependencies "
             "available in your approved Python environment"
         ) from error
+    return plt
+
+
+def save_comparison(pixels, stats, threshold, deviation, mask, source, units, threshold_k, show=False):
+    """Save a four-panel figure under diagnostics, using a new filename each time."""
+    plt = get_pyplot(show)
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 9), constrained_layout=True)
     try:
