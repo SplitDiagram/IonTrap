@@ -70,6 +70,16 @@ Importantly, we don't manually tune parameters on the final test set. We tune on
 
 This measures how much a peak stands out from its surrounding signal.
 
+The current `SpotAnalyzer` uses independent controls: `peak_baseline_window`
+(default 9, a positive odd integer) sets the local median-filter size,
+`min_peak_distance` controls spatial suppression, and `min_peak_prominence`
+sets the minimum local peak contrast. LoG has its own finite, non-negative
+`min_log_response` (default 0.05), with the existing numerical floor of `1e-12`.
+LoG spatial suppression still uses the existing `min_peak_distance` setting.
+Older JSON configurations that omit the new fields receive their defaults.
+Both spot inspection commands support `--peak-baseline-window` and
+`--min-log-response`, and report their values in the diagnostics.
+
 Rather than requiring every peak to exceed a fixed intensity of, say, 0.3, we could express its required strength relative to background noise.
 
 For example:

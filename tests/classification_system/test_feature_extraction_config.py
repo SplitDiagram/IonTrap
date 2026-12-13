@@ -22,6 +22,8 @@ DEFAULT_VALUES = {
     "enable_blob_detection": True,
     "enable_gaussian_fit": False,
     "feature_version": "v1",
+    "peak_baseline_window": 9,
+    "min_log_response": 0.05,
 }
 
 CUSTOM_VALUES = {
@@ -36,13 +38,15 @@ CUSTOM_VALUES = {
     "enable_blob_detection": False,
     "enable_gaussian_fit": True,
     "feature_version": "features-v2",
+    "peak_baseline_window": 13,
+    "min_log_response": 0.025,
 }
 
 FLOAT_FIELDS = [
     "gaussian_sigma", "threshold_k", "min_peak_prominence",
-    "blob_min_sigma", "blob_max_sigma",
+    "blob_min_sigma", "blob_max_sigma", "min_log_response",
 ]
-INTEGER_FIELDS = ["min_region_area", "min_peak_distance"]
+INTEGER_FIELDS = ["min_region_area", "min_peak_distance", "peak_baseline_window"]
 BOOLEAN_FIELDS = ["enable_blob_detection", "enable_gaussian_fit"]
 
 
@@ -71,6 +75,8 @@ def test_smallest_integer_counts_and_small_positive_parameters_are_valid():
         min_region_area=1,
         min_peak_distance=1,
         min_peak_prominence=0,
+        peak_baseline_window=1,
+        min_log_response=0,
         blob_min_sigma=1e-12,
         blob_max_sigma=1e-12,
     )
@@ -88,8 +94,8 @@ def test_float_parameters_accept_finite_python_ints_and_floats(name, value):
     assert getattr(config, name) == value
 
 
-@pytest.mark.parametrize("name", ["gaussian_sigma", "min_peak_prominence"])
-def test_zero_is_valid_for_smoothing_and_prominence(name):
+@pytest.mark.parametrize("name", ["gaussian_sigma", "min_peak_prominence", "min_log_response"])
+def test_zero_is_valid_for_smoothing_and_contrast_thresholds(name):
     FeatureExtractionConfig(**{name: 0.0}).validate()
 
 
@@ -125,6 +131,20 @@ def test_rejects_non_finite_float_parameters(name, value):
 @pytest.mark.parametrize("value", [1, 7])
 def test_accepts_positive_integer_parameters(name, value):
     FeatureExtractionConfig(**{name: value}).validate()
+
+
+@pytest.mark.parametrize("window", [2, 8, 10])
+def test_peak_baseline_window_rejects_positive_even_integers(window):
+    with pytest.raises(ValueError, match="peak_baseline_window must be odd"):
+        FeatureExtractionConfig(peak_baseline_window=window).validate()
+
+
+def test_existing_positional_configuration_arguments_keep_their_meaning():
+    legacy = {name: value for name, value in CUSTOM_VALUES.items()
+              if name not in ("peak_baseline_window", "min_log_response")}
+    config = FeatureExtractionConfig(*legacy.values())
+    config.validate()
+    assert asdict(config) == {**legacy, "peak_baseline_window": 9, "min_log_response": 0.05}
 
 
 @pytest.mark.parametrize("name", INTEGER_FIELDS)
@@ -220,6 +240,8 @@ def test_configuration_instances_are_independent():
     first.threshold_k = 9
     first.enable_blob_detection = False
     first.feature_version = "changed"
+    first.peak_baseline_window = 15
+    first.min_log_response = 0.2
     first.validate()
 
     assert asdict(second) == DEFAULT_VALUES
@@ -245,7 +267,7 @@ def test_from_json_loads_complete_settings(tmp_path, as_string):
 @pytest.mark.parametrize(
     "settings",
     [{}, {"threshold_k": 2.0}, {"enable_blob_detection": False, "enable_gaussian_fit": True},
-     {"feature_version": "json-v2"}],
+     {"feature_version": "json-v2"}, {"min_peak_distance": 2, "min_peak_prominence": 0.2}],
 )
 def test_from_json_uses_defaults_for_omitted_fields(tmp_path, settings):
     path = tmp_path / "features.json"
@@ -265,6 +287,10 @@ def test_from_json_uses_defaults_for_omitted_fields(tmp_path, settings):
         ({"min_region_area": 1.5}, TypeError, "min_region_area"),
         ({"min_peak_distance": 0}, ValueError, "min_peak_distance"),
         ({"min_peak_prominence": -0.1}, ValueError, "min_peak_prominence"),
+        ({"peak_baseline_window": 4}, ValueError, "peak_baseline_window"),
+        ({"peak_baseline_window": True}, TypeError, "peak_baseline_window"),
+        ({"min_log_response": -0.1}, ValueError, "min_log_response"),
+        ({"min_log_response": False}, TypeError, "min_log_response"),
         ({"blob_min_sigma": 4, "blob_max_sigma": 2}, ValueError, "blob_max_sigma"),
         ({"enable_blob_detection": "false"}, TypeError, "enable_blob_detection"),
         ({"enable_gaussian_fit": 1}, TypeError, "enable_gaussian_fit"),

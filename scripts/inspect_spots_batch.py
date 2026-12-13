@@ -8,7 +8,9 @@ SLSCropped; first SLSFull. Centre crops are used for Coloured/SLSCropped,
 bottom-left for scattering-heavy SLSFull. Default crop size is 384 pixels.
 Sensitivity backgrounds are re-estimated on those crops; compare variants
 within each crop, not counts directly against the full-image baseline.
-Settings vary one at a time. No automatic resizing or candidate truncation.
+Settings vary one at a time. Peak baseline window and LoG response cutoff stay
+fixed at their configured values during the existing sensitivity trials.
+No automatic resizing or candidate truncation.
 Reruns replace derived reports under data/processed/diagnostics/spot_batch.
 """
 
@@ -166,6 +168,7 @@ def save_sensitivity_report(label, rows, output, max_markers):
             axis.set_title(record["configuration_role"].removeprefix("sensitivity_") +
                            f'\ns={record["gaussian_sigma"]:g}, d={record["min_peak_distance"]}, p={record["min_peak_prominence"]:g}; '
                            f'LoG={record["enable_blob_detection"]} [{record["blob_min_sigma"]:g},{record["blob_max_sigma"]:g}]\n'
+                           f'window={record["median_window"]}, LoG cutoff={record["log_response_threshold"]:g}\n'
                            f'peaks={record["peak_count"]}, blobs={record["blob_count"]}; {record["processing_seconds"]:.2f}s', fontsize=9)
         fig.savefig(output, dpi=150)
     finally:

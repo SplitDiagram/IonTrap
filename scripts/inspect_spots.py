@@ -32,7 +32,7 @@ from src.classification_system.feature_extraction.spot_analyzer import SpotAnaly
 
 
 OUTPUT_DIRECTORY = Path("data/processed/diagnostics/spots")
-INSPECTION_VERSION = "spots-v1"
+INSPECTION_VERSION = "spots-v2"
 
 
 def positive_int(value):
@@ -45,9 +45,10 @@ def positive_int(value):
 def add_arguments(parser):
     parser.add_argument("--feature-config", type=Path, default=Path("config/feature_extraction.json"))
     parser.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"))
-    for name in ("gaussian-sigma", "min-peak-prominence", "blob-min-sigma", "blob-max-sigma", "threshold-k"):
+    for name in ("gaussian-sigma", "min-peak-prominence", "min-log-response", "blob-min-sigma", "blob-max-sigma", "threshold-k"):
         parser.add_argument("--" + name, type=float)
     parser.add_argument("--min-peak-distance", type=int)
+    parser.add_argument("--peak-baseline-window", type=int, help="Positive odd median-filter window size, independent of peak spacing")
     parser.add_argument("--no-blobs", action="store_true")
     parser.add_argument("--gaussian-fit", action="store_true")
     parser.add_argument("--max-markers", type=positive_int, default=40, help="Strongest markers shown per detector; never limits analysis")
@@ -56,7 +57,7 @@ def add_arguments(parser):
 
 def config_from_args(args):
     config = FeatureExtractionConfig.from_json(args.feature_config)
-    for field in ("gaussian_sigma", "min_peak_distance", "min_peak_prominence", "blob_min_sigma", "blob_max_sigma", "threshold_k"):
+    for field in ("gaussian_sigma", "min_peak_distance", "peak_baseline_window", "min_peak_prominence", "min_log_response", "blob_min_sigma", "blob_max_sigma", "threshold_k"):
         if getattr(args, field) is not None:
             setattr(config, field, getattr(args, field))
     if args.no_blobs:
@@ -114,9 +115,9 @@ def measurement_record(path, metadata, result, role="baseline"):
             "scaled_mad_noise": background.noise, "background_source": "unsmoothed ROI",
             **asdict(config), **asdict(stats), **result["timings"],
             "intensity_threshold": background.level + config.threshold_k*background.noise,
-            "log_response_threshold": max(config.min_peak_prominence, 1e-12),
+            "log_response_threshold": max(config.min_log_response, 1e-12),
             "log_scales": json.dumps([config.blob_min_sigma] if config.blob_min_sigma == config.blob_max_sigma else np.linspace(config.blob_min_sigma, config.blob_max_sigma, 6).tolist()),
-            "median_window": 2*max(config.min_peak_distance, 2)+1,
+            "median_window": config.peak_baseline_window,
             "gaussian_fit_success": diagnostics["gaussian_fit_success"],
             "inspection_version": INSPECTION_VERSION, "config_json": json.dumps(asdict(config), sort_keys=True),
             "preprocessing_assumptions": "explicit ROI only; no resize/padding; smoothing reflect/truncate=4; LoG and fit unsmoothed",
@@ -133,6 +134,7 @@ def summary_text(record):
             f'Fit width: {optional(record["spot_width"])}\nFit error: {optional(record["gaussian_fit_error"])}\n'
             f'Smoothing sigma: {record["gaussian_sigma"]:g} px\n'
             f'Distance: {record["min_peak_distance"]} px; prominence: {record["min_peak_prominence"]:g}\n'
+            f'Median window: {record["median_window"]}; LoG cutoff: {record["log_response_threshold"]:g}\n'
             f'LoG: {record["enable_blob_detection"]}, sigma {record["blob_min_sigma"]:g}–{record["blob_max_sigma"]:g}\n'
             f'Fit enabled: {record["enable_gaussian_fit"]}\nProcessing: {record["processing_seconds"]:.3f} s')
 

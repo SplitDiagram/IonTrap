@@ -44,6 +44,10 @@ class FeatureExtractionConfig:
     # Configuration / feature schema version
     feature_version: str = "v1"
 
+    # Independent detector tuning. Append to preserve existing positional arguments.
+    peak_baseline_window: int = 9
+    min_log_response: float = 0.05
+
     def validate(self) -> None:
         """
         Validate the configuration.
@@ -62,6 +66,7 @@ class FeatureExtractionConfig:
             "gaussian_sigma": (self.gaussian_sigma, 0.0),
             "threshold_k": (self.threshold_k, 0.0),
             "min_peak_prominence": (self.min_peak_prominence, 0.0),
+            "min_log_response": (self.min_log_response, 0.0),
             "blob_min_sigma": (self.blob_min_sigma, 0.0),
             "blob_max_sigma": (self.blob_max_sigma, 0.0),
         }
@@ -76,8 +81,8 @@ class FeatureExtractionConfig:
                     f"{name} must be a finite numeric value"
                 )
 
-            # Gaussian sigma and prominence can be zero.
-            if name in ("gaussian_sigma", "min_peak_prominence"):
+            # Smoothing and detector contrast thresholds can be zero.
+            if name in ("gaussian_sigma", "min_peak_prominence", "min_log_response"):
                 if value < minimum:
                     raise ValueError(
                         f"{name} must be >= {minimum}"
@@ -92,6 +97,7 @@ class FeatureExtractionConfig:
         int_params = {
             "min_region_area": self.min_region_area,
             "min_peak_distance": self.min_peak_distance,
+            "peak_baseline_window": self.peak_baseline_window,
         }
 
         for name, value in int_params.items():
@@ -107,6 +113,9 @@ class FeatureExtractionConfig:
                 raise ValueError(
                     f"{name} must be greater than zero"
                 )
+
+        if self.peak_baseline_window % 2 == 0:
+            raise ValueError("peak_baseline_window must be odd")
 
         if self.blob_max_sigma < self.blob_min_sigma:
             raise ValueError(

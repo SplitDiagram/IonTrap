@@ -176,12 +176,10 @@ class SpotAnalyzer:
         if not math.isfinite(threshold):
             raise ValueError("Calculated peak threshold is not finite")
 
-        # Estimate the nearby intensity baseline.
-        window = 2 * max(distance, 2) + 1
-
+        # Estimate local contrast independently of peak suppression distance.
         local_baseline = ndimage.median_filter(
             image,
-            size=window,
+            size=config.peak_baseline_window,
             mode="reflect",
         )
 
@@ -245,12 +243,10 @@ class SpotAnalyzer:
                 num=6,
             )
 
-        # The LoG response has different units from
-        # simple pixel prominence. This is an initial
-        # configurable response threshold, not a
-        # calibrated statistical confidence.
+        # Tune LoG response independently of local peak prominence.
+        # This threshold is not a calibrated statistical confidence.
         response_threshold = max(
-            float(config.min_peak_prominence),
+            float(config.min_log_response),
             1e-12,
         )
 

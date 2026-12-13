@@ -92,16 +92,75 @@ def test_prominence_is_local_median_contrast_and_boundary_is_inclusive(analyzer,
     assert analyzer.analyze(image, image, BackgroundStats(2, 0), replace(config, min_peak_prominence=3.01)).peak_count == 0
 
 
-def test_distance_changes_median_window_as_well_as_suppression(analyzer, config):
+def test_peak_distance_does_not_change_local_baseline_or_prominence(analyzer, config):
     image = gaussian(sigma=5)
     prominences = []
     for distance in (2, 6):
         cfg = replace(config, min_peak_distance=distance, min_peak_prominence=0, enable_blob_detection=False)
         peaks = analyzer._detect_peaks(image, BackgroundStats(0.1, 0), cfg)
-        window = image[27-distance:28+distance, 43-distance:44+distance]
+        half_window = cfg.peak_baseline_window // 2
+        window = image[27-half_window:28+half_window, 43-half_window:44+half_window]
+        assert len(peaks) == 1 and peaks[0][:2] == (27, 43)
         assert peaks[0][2] == pytest.approx(image[27, 43] - np.median(window))
         prominences.append(peaks[0][2])
-    assert prominences[1] > prominences[0]
+    assert prominences[1] == prominences[0]
+
+
+def test_baseline_window_changes_peak_contrast_without_changing_blobs(analyzer, config):
+    image = gaussian(sigma=5)
+    background = BackgroundStats(0.1, 0)
+    results = []
+    for size in (5, 13):
+        cfg = replace(config, peak_baseline_window=size, min_peak_prominence=0)
+        stats, diagnostics = analyzer.analyze_with_diagnostics(image, image, background, cfg)
+        half = size // 2
+        expected = image[27, 43] - np.median(image[27-half:28+half, 43-half:44+half])
+        assert diagnostics["peaks"][0][:2] == (27, 43)
+        assert stats.max_peak_prominence == pytest.approx(expected)
+        results.append((stats, diagnostics))
+    assert results[1][0].max_peak_prominence > results[0][0].max_peak_prominence
+    assert results[0][1]["blobs"] == results[1][1]["blobs"] != []
+
+
+def test_one_pixel_baseline_window_is_valid_and_only_removes_peaks(analyzer, config):
+    image = gaussian()
+    stats, diag = analyzer.analyze_with_diagnostics(
+        image, image, BackgroundStats(0.1, 0), replace(config, peak_baseline_window=1),
+    )
+    assert stats.peak_count == 0 and diag["peaks"] == []
+    assert stats.blob_count == 1  # Pixel minus its own median has zero contrast.
+
+
+def test_peak_prominence_threshold_does_not_change_log_detections(analyzer, config):
+    image = gaussian()
+    background = BackgroundStats(0.1, 0)
+    low_stats, low = analyzer.analyze_with_diagnostics(image, image, background, config)
+    high_stats, high = analyzer.analyze_with_diagnostics(
+        image, image, background, replace(config, min_peak_prominence=1),
+    )
+    assert low_stats.peak_count == 1 and high_stats.peak_count == 0
+    assert low["blobs"] == high["blobs"] != []
+
+
+def test_log_response_threshold_does_not_change_peak_detections(analyzer, config):
+    image = gaussian()
+    background = BackgroundStats(0.1, 0)
+    low_stats, low = analyzer.analyze_with_diagnostics(image, image, background, config)
+    high_stats, high = analyzer.analyze_with_diagnostics(
+        image, image, background, replace(config, min_log_response=1),
+    )
+    assert low_stats.blob_count == 1 and high_stats.blob_count == 0
+    assert low["peaks"] == high["peaks"] != []
+
+
+def test_log_response_threshold_remains_strict(analyzer, config):
+    image = gaussian()
+    background = BackgroundStats(0.1, 0)
+    config = replace(config, blob_min_sigma=3, blob_max_sigma=3, min_log_response=0)
+    response = analyzer._detect_blobs(image, background, config)[0][3]
+    assert analyzer._detect_blobs(image, background, replace(config, min_log_response=response)) == []
+    below = replace(config, min_log_response=float(np.nextafter(response, -np.inf)))
+    assert len(analyzer._detect_blobs(image, background, below)) == 1
 
 
 @pytest.mark.parametrize("distance,count", [(2, 2), (4, 2), (5, 1)])
@@ -263,6 +322,10 @@ def test_mutated_background_is_revalidated(analyzer, config, field, value, error
 @pytest.mark.parametrize("field,value,error", [
     ("min_peak_distance", 0, ValueError), ("min_peak_distance", True, TypeError),
     ("min_peak_prominence", -1, ValueError), ("min_peak_prominence", np.nan, TypeError),
+    ("peak_baseline_window", 0, ValueError), ("peak_baseline_window", 4, ValueError),
+    ("peak_baseline_window", True, TypeError), ("peak_baseline_window", 9.0, TypeError),
+    ("min_log_response", -1, ValueError), ("min_log_response", np.inf, TypeError),
+    ("min_log_response", np.nan, TypeError), ("min_log_response", True, TypeError),
     ("blob_min_sigma", 0, ValueError), ("blob_max_sigma", 0.5, ValueError),
     ("enable_blob_detection", 1, TypeError), ("enable_gaussian_fit", "yes", TypeError),
 ])
