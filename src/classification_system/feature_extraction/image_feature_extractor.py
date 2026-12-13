@@ -24,13 +24,13 @@ class ImageFeatureExtractor:
         ImageFeatures containing the numerical evidence vector.
 
     Pipeline:
-        1. Validate input and configuration.
-        2. Estimate background on original pixels.
-        3. Create a Gaussian-smoothed working image.
-        4. Analyse connected bright regions.
-        5. Detect peaks, blobs and optional Gaussian fits.
-        6. Calculate signal-to-noise and quality flags.
-        7. Assemble ImageFeatures.
+        1. Receive and validate the PreparedImage.
+        2. Estimate background on the original pixels.
+        3. Make a separate Gaussian-smoothed copy.
+        4. Send the smoothed image and background statistics to RegionAnalyzer.
+        5. Send the original image, smoothed image and background statistics to SpotAnalyzer.
+        6. Combine BackgroundStats, RegionStats and SpotStats.
+        7. Calculate the global SNR proxy, attach quality flags and return ImageFeatures.
 
     Does not load files, modify inputs or classify ions.
     """
