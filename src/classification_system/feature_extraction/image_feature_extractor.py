@@ -166,7 +166,9 @@ class ImageFeatureExtractor:
         )
 
         # 7. Record meaningful numerical warnings.
-        quality_flags = []
+        # Preserve warnings from preprocessing and add
+        # any new warnings discovered during feature extraction.
+        quality_flags = list(prepared_image.quality_flags)
 
         if background.noise == 0:
             quality_flags.append(

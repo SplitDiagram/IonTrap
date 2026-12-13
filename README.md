@@ -1,3 +1,6 @@
+For the current complete evidence-vector tools, commands, output schema and
+review findings, see [Feature inspection](docs/feature_inspection.md).
+
 These are two really important architecture questions, especially your observation that **multiple ions tend to form a diagonal line**. That gives us useful knowledge about the physical experiment that we can incorporate into our computer vision.
 
 And you're right about LoG: **we shouldn't automatically apply Gaussian smoothing before every algorithm**, because some algorithms already perform their own smoothing.
