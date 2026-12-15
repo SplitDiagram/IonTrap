@@ -8,6 +8,9 @@ from scipy.optimize import least_squares
 from .feature_extraction_config import FeatureExtractionConfig
 from .image_features import BackgroundStats, SpotStats
 
+from skimage.feature import blob_log
+from scipy.ndimage import gaussian_laplace
+
 
 class SpotAnalyzer:
     """
@@ -220,6 +223,7 @@ class SpotAnalyzer:
             for y, x in selected
         ]
 
+
     def _detect_blobs(
         self,
         image: np.ndarray,
@@ -227,101 +231,75 @@ class SpotAnalyzer:
         config: FeatureExtractionConfig,
     ) -> list[tuple[int, int, float, float]]:
         """
-        Detect bright blobs across multiple LoG scales.
+        Detect bright blobs using scikit-image's LoG detector.
 
-        Uses scale-normalised -sigma^2 * GaussianLaplacian.
+        Returns:
+            (y, x, sigma, LoG_response)
 
-        The LoG response is positive for bright spot centres.
+        These are candidate spots, not confirmed ions.
         """
 
-        if config.blob_min_sigma == config.blob_max_sigma:
-            scales = [float(config.blob_min_sigma)]
-        else:
-            scales = np.linspace(
-                config.blob_min_sigma,
-                config.blob_max_sigma,
-                num=6,
-            )
-
-        # Tune LoG response independently of local peak prominence.
-        # This threshold is not a calibrated statistical confidence.
-        response_threshold = max(
-            float(config.min_log_response),
-            1e-12,
+        # Remove the constant background offset.
+        corrected = (
+            image.astype(np.float64, copy=False)
+            - background.level
         )
 
+        # Detect blobs across the configured scales.
+        blobs = blob_log(
+            corrected,
+            min_sigma=config.blob_min_sigma,
+            max_sigma=config.blob_max_sigma,
+            num_sigma=(
+                1 if config.blob_min_sigma == config.blob_max_sigma
+                else 6
+            ),
+            threshold=config.min_log_response,
+            overlap=0.5,
+            log_scale=False,
+        )
+
+        # Preserve our original background-intensity gate.
         intensity_threshold = (
             background.level
             + config.threshold_k * background.noise
         )
 
-        if not math.isfinite(intensity_threshold):
-            raise ValueError("Calculated blob threshold is not finite")
+        results = []
 
-        candidates = []
+        # Calculate response only at scales actually detected.
+        response_cache = {}
 
-        for sigma in scales:
+        for y, x, sigma in blobs:
+            y, x = int(y), int(x)
             sigma = float(sigma)
 
-            response = -(
-                sigma ** 2
-            ) * ndimage.gaussian_laplace(
-                image,
-                sigma=sigma,
-                mode="reflect",
+            if image[y, x] <= intensity_threshold:
+                continue
+
+            if sigma not in response_cache:
+                response_cache[sigma] = (
+                    -sigma**2 * gaussian_laplace(
+                        corrected,
+                        sigma=sigma,
+                        mode="reflect",
+                    )
+                )
+
+            response = float(
+                response_cache[sigma][y, x]
             )
 
-            neighbourhood_max = ndimage.maximum_filter(
-                response,
-                size=3,
-                mode="reflect",
-            )
+            results.append((y, x, sigma, response))
 
-            candidate_mask = (
-                (response == neighbourhood_max)
-                & (response > response_threshold)
-                & (image > intensity_threshold)
-            )
-
-            coordinates = self._local_max_coordinates(
-                response,
-                candidate_mask,
-            )
-
-            for y, x in coordinates:
-                candidates.append((
-                    int(y),
-                    int(x),
-                    sigma,
-                    float(response[y, x]),
-                ))
-
-        # Prefer the strongest response across scales.
-        candidates.sort(
-            key=lambda item: item[3],
+        # Strongest candidates first.
+        results.sort(
+            key=lambda blob: blob[3],
             reverse=True,
         )
 
-        # Suppress repeated detections of the same spot
-        # at nearby positions and different scales.
-        selected = []
+        return results
 
-        distance_sq = config.min_peak_distance ** 2
-
-        for candidate in candidates:
-            y, x, sigma, score = candidate
-
-            duplicate = any(
-                (y - other[0]) ** 2
-                + (x - other[1]) ** 2
-                < distance_sq
-                for other in selected
-            )
-
-            if not duplicate:
-                selected.append(candidate)
-
-        return selected
 
     
     def _local_max_coordinates(
