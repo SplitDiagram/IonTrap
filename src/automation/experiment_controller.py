@@ -1,4 +1,5 @@
 
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable
 
@@ -58,9 +59,9 @@ class ExperimentController:
 
     @property
     def events(self) -> tuple[ExperimentEvent, ...]:
-        """Return a snapshot of recorded events."""
+        """Return independent copies of recorded events."""
         return tuple(
-            replace(event, details=event.details.copy())
+            replace(event, details=deepcopy(event.details))
             for event in self._events
         )
 
@@ -74,7 +75,7 @@ class ExperimentController:
             ExperimentEvent(
                 action=action,
                 success=success,
-                details=details,
+                details=deepcopy(details),
             )
         )
 
