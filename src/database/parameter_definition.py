@@ -4,6 +4,7 @@ import re
 
 from dataclasses import dataclass
 from enum import Enum
+from decimal import Decimal
 
 
 class ParameterDataType(str, Enum):
@@ -266,9 +267,17 @@ class ParameterDefinition:
                     f"Invalid stored float: {stored_value!r}"
                 )
 
-            return self.validate_value(
-                float(stored_value)
-            )
+            decoded = float(stored_value)
+
+            # Prevent nonzero measurements from silently
+            # underflowing to zero during conversion.
+            if decoded == 0.0 and not Decimal(stored_value).is_zero():
+                raise ValueError(
+                    f"{self.parameter_id} is too small "
+                    "to represent as a nonzero float"
+                )
+
+            return self.validate_value(decoded)
 
         if self.data_type == ParameterDataType.BOOLEAN:
 
