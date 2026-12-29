@@ -176,7 +176,7 @@ class ExperimentDatabase:
                     """
                     SELECT name
                     FROM sqlite_master
-                    WHERE name NOT LIKE 'sqlite_%'
+                    WHERE name NOT GLOB 'sqlite_*'
                     """
                 ).fetchall()
 
