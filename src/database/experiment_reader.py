@@ -1,5 +1,6 @@
 
 import json
+import math
 import sqlite3
 
 from datetime import datetime
@@ -503,13 +504,24 @@ class ExperimentReader:
     ) -> EventRecord:
 
         def reject_constant(value):
+            """Reject non-standard JSON numerical constants."""
             raise ValueError(
                 f"Invalid JSON constant: {value}"
             )
 
+        def parse_finite_float(value: str) -> float:
+            """Reject numbers outside the finite float range."""
+            result = float(value)
+            if not math.isfinite(result):
+                raise ValueError(
+                    f"JSON number exceeds finite float range: {value}"
+                )
+            return result
+
         details = json.loads(
             row["details"],
             parse_constant=reject_constant,
+            parse_float=parse_finite_float,
         )
 
         if not isinstance(details, dict):

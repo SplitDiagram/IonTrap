@@ -212,7 +212,9 @@ class ExperimentLogger:
                 phase=ExperimentPhase.SETUP,
                 event_type="ATTEMPT_STARTED",
                 status=EventStatus.COMPLETED,
-                details_json="{}",
+                details_json=self._encode_details({
+                    "notes": notes,
+                }),
                 timestamp=timestamp,
             )
 
