@@ -1,7 +1,8 @@
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 import numpy as np
 
@@ -9,30 +10,49 @@ import numpy as np
 @dataclass(frozen=True)
 class CameraCapture:
     """
-    One acquired camera frame and its metadata.
+    One frame acquired from a camera.
 
     pixels:
-        Raw image array, before preprocessing.
+        Original acquired image, without display processing.
+
+    source_id:
+        Identifier describing the frame's source.
+
+    captured_at:
+        Time associated with acquisition of the frame.
+
+    metadata:
+        Camera settings and other acquisition information.
     """
+
     pixels: np.ndarray
     source_id: str
     captured_at: datetime
 
+    metadata: dict[str, Any] = field(
+        default_factory=dict
+    )
+
 
 class CameraAdapter(ABC):
-    """Common interface for simulated and real cameras."""
+    """
+    Common interface for simulated and physical cameras.
+
+    Camera-specific acquisition and streaming behaviour
+    is handled by the individual implementations.
+    """
 
     @abstractmethod
     def connect(self) -> None:
-        """Prepare the camera for image acquisition."""
+        """Connect to and initialise the camera."""
         pass
 
     @abstractmethod
     def capture_image(self) -> CameraCapture:
-        """Acquire and return one camera frame."""
+        """Retrieve the next available raw camera frame."""
         pass
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Release the camera connection."""
+        """Release the camera and its resources."""
         pass

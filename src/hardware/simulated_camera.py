@@ -1,171 +1,288 @@
 
+import math
+import random
+import time
+
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from .camera_adapter import CameraAdapter, CameraCapture
+from .camera_adapter import (
+    CameraAdapter,
+    CameraCapture,
+)
 
 
 class SimulatedCameraAdapter(CameraAdapter):
     """
-    Simulates camera acquisition using saved image files.
+    Simulated camera using existing image files.
 
-    Each capture returns the next image in sorted order.
+    Supports sequential image playback or random playback
+    with an optional frame-holding interval.
 
-    Supported:
-        PNG, JPEG, TIFF, BMP and NPY.
-
-    No camera hardware or ZWO SDK is required.
+    Does not simulate camera physics or experimental
+    responses to trap adjustments.
     """
 
     SUPPORTED_EXTENSIONS = {
-        ".png", ".jpg", ".jpeg",
-        ".tif", ".tiff", ".bmp", ".npy",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".tif",
+        ".tiff",
+        ".bmp",
+        ".npy",
     }
 
     def __init__(
         self,
-        image_directory: str | Path,
+        image_directory: str | Path = "data/raw/SLSFull",
         loop: bool = False,
+        *,
+        random_playback: bool = False,
+        hold_seconds: float = 5.0,
+        seed: int | None = None,
     ) -> None:
 
+        if type(hold_seconds) not in (int, float):
+            raise TypeError("hold_seconds must be numeric")
+
+        if not math.isfinite(hold_seconds):
+            raise ValueError("hold_seconds must be finite")
+
+        if hold_seconds < 0:
+            raise ValueError(
+                "hold_seconds cannot be negative"
+            )
+
         self._directory = Path(image_directory)
+
         self._loop = loop
+        self._random_playback = random_playback
+        self._hold_seconds = float(hold_seconds)
+
+        self._random = random.Random(seed)
 
         self._connected = False
-        self._image_files: list[Path] = []
+
+        self._image_paths: list[Path] = []
         self._index = 0
 
-    @property
-    def is_connected(self) -> bool:
-        return self._connected
+        self._current_path: Path | None = None
+        self._current_pixels: np.ndarray | None = None
+        self._selected_at: float | None = None
 
-    @property
-    def remaining_images(self) -> int:
-        if not self._connected:
-            return 0
-
-        return len(self._image_files) - self._index
+    # --------------------------------------------------
+    # Camera lifecycle
+    # --------------------------------------------------
 
     def connect(self) -> None:
-        """
-        Discover saved images and prepare acquisition.
-        """
+        """Discover available image files."""
 
         if self._connected:
-            raise RuntimeError(
-                "Simulated camera is already connected"
-            )
+            return
 
         if not self._directory.is_dir():
             raise FileNotFoundError(
-                f"Image directory not found: {self._directory}"
+                f"Image directory not found: "
+                f"{self._directory}"
             )
 
-        files = sorted(
+        paths = sorted(
             path
             for path in self._directory.iterdir()
-            if (
-                path.is_file()
-                and path.suffix.lower()
-                in self.SUPPORTED_EXTENSIONS
-            )
+            if path.is_file()
+            and path.suffix.lower()
+            in self.SUPPORTED_EXTENSIONS
         )
 
-        if not files:
+        if not paths:
             raise ValueError(
-                "No supported images found in directory"
+                f"No supported images found in "
+                f"{self._directory}"
             )
 
-        self._image_files = files
+        self._image_paths = paths
         self._index = 0
+
+        self._current_path = None
+        self._current_pixels = None
+        self._selected_at = None
+
         self._connected = True
 
+    def disconnect(self) -> None:
+        """Clear the simulated camera state."""
+
+        self._connected = False
+
+        self._image_paths = []
+        self._index = 0
+
+        self._current_path = None
+        self._current_pixels = None
+        self._selected_at = None
+
+    # --------------------------------------------------
+    # Frame acquisition
+    # --------------------------------------------------
+
     def capture_image(self) -> CameraCapture:
-        """
-        Return the next stored image as a simulated capture.
-        """
+        """Return an original image as a camera frame."""
 
         if not self._connected:
             raise RuntimeError(
-                "Camera must be connected before capture"
+                "Simulated camera is not connected"
             )
 
-        if self._index >= len(self._image_files):
+        if self._random_playback:
+
+            path, pixels = self._get_random_frame()
+
+        else:
+
+            path, pixels = self._get_sequential_frame()
+
+        return CameraCapture(
+            # Each capture owns an independent array.
+            pixels=pixels.copy(),
+
+            source_id=path.name,
+
+            captured_at=datetime.now(timezone.utc),
+
+            metadata={
+                "camera_model": "Simulated camera",
+                "acquisition_mode": "file_playback",
+                "simulated": True,
+                "source_filename": path.name,
+
+                # Original acquisition settings are unknown.
+                "exposure_us": None,
+                "gain": None,
+
+                "image_dtype": str(pixels.dtype),
+                "image_shape": list(pixels.shape),
+            },
+        )
+
+    # --------------------------------------------------
+    # Sequential playback
+    # --------------------------------------------------
+
+    def _get_sequential_frame(
+        self,
+    ) -> tuple[Path, np.ndarray]:
+
+        if self._index >= len(self._image_paths):
+
             if not self._loop:
-                raise RuntimeError(
-                    "No more simulated images available"
+                raise StopIteration(
+                    "No more simulated camera images"
                 )
 
             self._index = 0
 
-        path = self._image_files[self._index]
+        path = self._image_paths[self._index]
 
-        # Load the image before advancing the sequence.
         pixels = self._load_image(path)
 
-        capture = CameraCapture(
-            pixels=pixels,
-            source_id=path.name,
-            captured_at=datetime.now(timezone.utc),
-        )
-
+        # Advance only after successful loading.
         self._index += 1
 
-        return capture
+        return path, pixels
 
-    def disconnect(self) -> None:
-        """Close the simulated camera session."""
+    # --------------------------------------------------
+    # Random playback
+    # --------------------------------------------------
 
-        if not self._connected:
-            raise RuntimeError(
-                "Simulated camera is already disconnected"
-            )
+    def _get_random_frame(
+        self,
+    ) -> tuple[Path, np.ndarray]:
 
-        self._connected = False
-        self._image_files = []
-        self._index = 0
+        now = time.monotonic()
 
-    def _load_image(self, path: Path) -> np.ndarray:
-        """
-        Load original pixel data without preprocessing.
+        should_select = (
+            self._current_pixels is None
+            or self._selected_at is None
+            or now - self._selected_at
+            >= self._hold_seconds
+        )
 
-        The existing ImagePreprocessor will handle
-        grayscale conversion, ROI and normalisation.
-        """
+        if should_select:
+
+            # Avoid immediately repeating the same image
+            # when other images are available.
+            candidates = [
+                path
+                for path in self._image_paths
+                if path != self._current_path
+            ]
+
+            if not candidates:
+                candidates = self._image_paths
+
+            path = self._random.choice(candidates)
+
+            pixels = self._load_image(path)
+
+            self._current_path = path
+            self._current_pixels = pixels
+            self._selected_at = time.monotonic()
+
+        return self._current_path, self._current_pixels
+
+    # --------------------------------------------------
+    # Image loading
+    # --------------------------------------------------
+
+    @staticmethod
+    def _load_image(path: Path) -> np.ndarray:
+        """Load original pixels without normalisation."""
 
         if path.suffix.lower() == ".npy":
+
             pixels = np.load(
                 path,
                 allow_pickle=False,
             )
+
         else:
+
             with Image.open(path) as image:
+
+                # Convert palette-based images into their
+                # actual RGB representation.
+                if image.mode == "P":
+                    image = image.convert("RGB")
+
                 pixels = np.array(image)
 
         if pixels.ndim not in (2, 3):
             raise ValueError(
-                "Camera image must be 2D or 3D"
+                "Image must be a 2D or 3D array"
             )
 
         if pixels.size == 0:
+            raise ValueError("Image cannot be empty")
+
+        if pixels.ndim == 3:
+
+            if pixels.shape[2] not in (3, 4):
+                raise ValueError(
+                    "Colour images must have 3 or 4 channels"
+                )
+
+        if pixels.dtype.kind not in ("u", "i", "f"):
             raise ValueError(
-                "Camera image cannot be empty"
+                "Image must contain real numerical pixels"
             )
 
-        if not (
-            np.issubdtype(pixels.dtype, np.integer)
-            or np.issubdtype(pixels.dtype, np.floating)
-        ):
-            raise TypeError(
-                "Camera image must contain real numeric pixels"
-            )
-
-        if not np.isfinite(pixels).all():
+        if not np.all(np.isfinite(pixels)):
             raise ValueError(
-                "Camera image contains non-finite values"
+                "Image contains non-finite pixel values"
             )
 
-        return pixels.copy()
+        return pixels
