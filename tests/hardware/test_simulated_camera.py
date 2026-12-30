@@ -13,6 +13,7 @@ import pytest
 from src.hardware import camera_adapter, simulated_camera
 from src.hardware.camera_adapter import CameraAdapter, CameraCapture
 from src.hardware.simulated_camera import SimulatedCameraAdapter
+from src.preprocessing.file_image_source import FileImageSource
 
 
 @pytest.fixture
@@ -76,13 +77,17 @@ def test_disconnect_resets_and_reconnect_rediscovers_files(sequence):
 
 
 @pytest.mark.parametrize("suffix, pixels", [
+    (".png", np.array([[0, 128, 255]], dtype=np.uint8)),
     (".png", np.arange(45, dtype=np.uint8).reshape(3, 5, 3)),
     (".png", np.arange(60, dtype=np.uint8).reshape(3, 5, 4)),
     (".bmp", np.arange(15, dtype=np.uint8).reshape(3, 5)),
     (".tif", np.array([[0, 255, 256], [1024, 32768, 65535]], dtype=np.uint16)),
+    (".tiff", np.array([[0, 256, 4095, 32768, 65535]], dtype=">u2")),
+    (".tiff", np.array([[-100, 0, 70000]], dtype=np.int32)),
     (".tiff", np.array([[-12.5, 0, 1.25], [2, 256, 4096]], dtype=np.float32)),
     (".npy", np.array([[-0.5, 0.25, 4000.125]], dtype=np.float64)),
     (".npy", np.arange(90, dtype=">u2").reshape(5, 6, 3)),
+    (".npy", np.array([[[0, 256, 4095, 65535]]], dtype=np.uint16)),
 ])
 def test_lossless_capture_preserves_raw_shape_channels_dtype_and_values(tmp_path, suffix, pixels):
     path = tmp_path / ("raw" + suffix)
@@ -99,6 +104,50 @@ def test_lossless_capture_preserves_raw_shape_channels_dtype_and_values(tmp_path
     assert capture.captured_at.utcoffset() is not None
     assert capture.pixels.dtype == pixels.dtype
     np.testing.assert_array_equal(capture.pixels, pixels)
+    if suffix in FileImageSource.SUPPORTED_FORMATS:
+        reference = FileImageSource().load(path)
+        assert capture.pixels.dtype == reference.pixels.dtype
+        np.testing.assert_array_equal(capture.pixels, reference.pixels)
+
+
+def assert_matches_file_source(path, expected):
+    camera = SimulatedCameraAdapter(path.parent)
+    camera.connect()
+    capture = camera.capture_image()
+    reference = FileImageSource().load(path)
+    assert capture.pixels.dtype == reference.pixels.dtype == expected.dtype
+    assert capture.metadata["image_shape"] == list(expected.shape)
+    np.testing.assert_array_equal(capture.pixels, expected)
+    np.testing.assert_array_equal(capture.pixels, reference.pixels)
+
+
+@pytest.mark.parametrize("mode,values,rgb", [
+    ("CMYK", [(255, 0, 0, 0), (0, 0, 0, 255)], [[0, 255, 255], [0, 0, 0]]),
+    ("LA", [(37, 0), (210, 255)], [[37, 37, 37], [210, 210, 210]]),
+    ("1", [0, 255], [[0, 0, 0], [255, 255, 255]]),
+    ("P", [1, 0], [[40, 50, 60], [10, 20, 30]]),
+])
+def test_unusual_pillow_modes_become_rgb(tmp_path, mode, values, rgb):
+    path = tmp_path / ("sample.tiff" if mode == "CMYK" else "sample.png")
+    image = Image.new(mode, (2, 1))
+    if mode == "P":
+        image.putpalette([10, 20, 30, 40, 50, 60])
+    image.putdata(values)
+    image.save(path)
+    with Image.open(path) as stored:
+        assert stored.mode == mode
+    assert_matches_file_source(path, np.array([rgb], dtype=np.uint8))
+
+
+@pytest.mark.parametrize("orientation", [2, 6], ids=["mirror", "clockwise"])
+def test_exif_orientation_matches_file_source(tmp_path, orientation):
+    pixels = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
+    path = tmp_path / "oriented.png"
+    exif = Image.Exif()
+    exif[274] = orientation
+    Image.fromarray(pixels).save(path, exif=exif)
+    expected = np.fliplr(pixels) if orientation == 2 else np.rot90(pixels, k=-1)
+    assert_matches_file_source(path, expected)
 
 
 @pytest.mark.parametrize("suffix", [".jpg", ".JPEG"])
