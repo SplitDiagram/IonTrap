@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .camera_adapter import (
     CameraAdapter,
@@ -253,9 +253,18 @@ class SimulatedCameraAdapter(CameraAdapter):
 
             with Image.open(path) as image:
 
-                # Convert palette-based images into their
-                # actual RGB representation.
-                if image.mode == "P":
+                image = ImageOps.exif_transpose(image)
+
+                if image.mode not in (
+                    "L",
+                    "RGB",
+                    "RGBA",
+                    "I;16",
+                    "I;16B",
+                    "I;16L",
+                    "I",
+                    "F",
+                ):
                     image = image.convert("RGB")
 
                 pixels = np.array(image)

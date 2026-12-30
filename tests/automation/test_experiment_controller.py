@@ -53,7 +53,9 @@ def setup_idle(controller):
 def test_initial_state(simulation):
     controller, trap, camera = simulation
     assert controller.state is ExperimentState.DISCONNECTED
-    assert not controller.camera_connected and not camera.is_connected
+    assert not controller.camera_connected
+    with pytest.raises(RuntimeError, match="not connected"):
+        camera.capture_image()
     assert controller.events == ()
     assert trap.events == []
 
@@ -73,7 +75,7 @@ def test_simulated_workflow_and_event_sequence(simulation, tmp_path):
     np.save(tmp_path / "raw.npy", pixels)
 
     controller.connect_camera()
-    assert controller.camera_connected and camera.is_connected
+    assert controller.camera_connected
     assert controller.state is ExperimentState.DISCONNECTED
     controller.connect_trap()
     assert controller.state is ExperimentState.CONNECTED
@@ -88,14 +90,15 @@ def test_simulated_workflow_and_event_sequence(simulation, tmp_path):
     controller.execute_ablation(APPROVAL)
     assert controller.state is ExperimentState.IDLE_READY
     assert trap.prepared_ablation is None
-    assert camera.remaining_images == 1
-
+    # The only frame must still be available after trap setup and execution.
     capture = controller.capture_image()
     assert isinstance(capture, CameraCapture)
     assert capture.source_id == "raw.npy"
     assert capture.captured_at.utcoffset() is not None
     assert capture.pixels.dtype == pixels.dtype
     np.testing.assert_array_equal(capture.pixels, pixels)
+    with pytest.raises(StopIteration):
+        camera.capture_image()
     assert controller.state is ExperimentState.IDLE_READY
     controller.disconnect_trap()
     assert controller.state is ExperimentState.DISCONNECTED

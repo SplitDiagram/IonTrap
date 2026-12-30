@@ -22,15 +22,12 @@ def sequence(tmp_path):
     return tmp_path
 
 
-def test_starts_disconnected_and_rejects_capture_and_disconnect(sequence):
+def test_starts_disconnected_and_disconnect_is_idempotent(sequence):
     camera = SimulatedCameraAdapter(sequence)
     assert isinstance(camera, CameraAdapter)
-    assert not camera.is_connected
-    assert camera.remaining_images == 0
+    camera.disconnect()
     with pytest.raises(RuntimeError, match="connected"):
         camera.capture_image()
-    with pytest.raises(RuntimeError, match="already disconnected"):
-        camera.disconnect()
 
 
 def test_sorted_discovery_and_exhaustion(sequence):
@@ -38,21 +35,16 @@ def test_sorted_discovery_and_exhaustion(sequence):
     (sequence / "directory.png").mkdir()
     camera = SimulatedCameraAdapter(str(sequence), loop=False)
     camera.connect()
-    assert camera.is_connected
-    assert camera.remaining_images == 2
 
     first = camera.capture_image()
     assert first.source_id == "first.PNG"
     np.testing.assert_array_equal(first.pixels, np.full((2, 4), 42))
-    assert camera.remaining_images == 1
-    with pytest.raises(RuntimeError, match="already connected"):
-        camera.connect()
+    camera.connect()
     second = camera.capture_image()
     assert second.source_id == "second.npy"
     np.testing.assert_array_equal(second.pixels, np.full((3, 5), 1024))
-    with pytest.raises(RuntimeError, match="No more"):
+    with pytest.raises(StopIteration, match="No more"):
         camera.capture_image()
-    assert camera.remaining_images == 0
 
 
 def test_loop_restarts_without_reusing_mutated_pixels(sequence):
@@ -72,17 +64,15 @@ def test_disconnect_resets_and_reconnect_rediscovers_files(sequence):
     camera.connect()
     camera.capture_image()
     camera.disconnect()
-    assert not camera.is_connected
-    assert camera.remaining_images == 0
+    camera.disconnect()
     with pytest.raises(RuntimeError):
         camera.capture_image()
-    with pytest.raises(RuntimeError):
-        camera.disconnect()
 
     np.save(sequence / "third.npy", np.ones((2, 2)))
     camera.connect()
-    assert camera.remaining_images == 3
-    assert camera.capture_image().source_id == "first.PNG"
+    assert [camera.capture_image().source_id for _ in range(3)] == [
+        "first.PNG", "second.npy", "third.npy",
+    ]
 
 
 @pytest.mark.parametrize("suffix, pixels", [
@@ -138,16 +128,18 @@ def test_invalid_directory_leaves_camera_disconnected(tmp_path, case, error):
     camera = SimulatedCameraAdapter(folder)
     with pytest.raises(error):
         camera.connect()
-    assert not camera.is_connected
-    assert camera.remaining_images == 0
+    with pytest.raises(RuntimeError):
+        camera.capture_image()
 
 
 @pytest.mark.parametrize("pixels, error", [
     (np.array(1), ValueError), (np.zeros(3), ValueError),
     (np.zeros((2, 3, 4, 5)), ValueError),
     (np.empty((0, 4)), ValueError), (np.empty((3, 0, 3)), ValueError),
-    (np.array([[1j]]), TypeError), (np.array([[True]]), TypeError),
-    (np.array([["text"]]), TypeError),
+    (np.zeros((2, 3, 1)), ValueError), (np.zeros((2, 3, 2)), ValueError),
+    (np.zeros((2, 3, 5)), ValueError),
+    (np.array([[1j]]), ValueError), (np.array([[True]]), ValueError),
+    (np.array([["text"]]), ValueError),
     (np.array([[np.nan]]), ValueError), (np.array([[np.inf]]), ValueError),
     (np.array([[-np.inf]]), ValueError),
 ])
@@ -157,7 +149,8 @@ def test_invalid_npy_does_not_consume_frame(tmp_path, pixels, error):
     camera.connect()
     with pytest.raises(error):
         camera.capture_image()
-    assert camera.remaining_images == 1
+    np.save(tmp_path / "bad.npy", np.ones((2, 3)))
+    np.testing.assert_array_equal(camera.capture_image().pixels, np.ones((2, 3)))
 
 
 def test_failed_decode_retries_same_file_after_repair(sequence):
@@ -168,7 +161,6 @@ def test_failed_decode_retries_same_file_after_repair(sequence):
     assert camera.capture_image().source_id == "first.PNG"
     with pytest.raises(UnidentifiedImageError):
         camera.capture_image()
-    assert camera.remaining_images == 2
 
     repaired = np.arange(12, dtype=np.uint8).reshape(3, 4)
     Image.fromarray(repaired).save(path)
@@ -179,7 +171,8 @@ def test_failed_decode_retries_same_file_after_repair(sequence):
 
 
 def test_camera_modules_have_no_hardware_dependencies(sequence):
-    allowed = {"abc", "dataclasses", "datetime", "pathlib", "numpy", "PIL", "camera_adapter"}
+    allowed = {"abc", "dataclasses", "datetime", "pathlib", "numpy", "PIL", "camera_adapter",
+               "math", "time", "random", "typing"}
     for module in (camera_adapter, simulated_camera):
         for node in ast.walk(ast.parse(inspect.getsource(module))):
             if isinstance(node, ast.ImportFrom):
@@ -205,3 +198,62 @@ def test_camera_modules_have_no_hardware_dependencies(sequence):
         camera.capture_image()
         camera.capture_image()
         camera.disconnect()
+
+
+def test_random_hold_boundary_and_buffer_ownership(sequence, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(simulated_camera.time, "monotonic", lambda: now)
+    camera = SimulatedCameraAdapter(sequence, random_playback=True, hold_seconds=5, seed=4)
+    camera.connect()
+    first = camera.capture_image()
+    saved = first.pixels.copy()
+    first.pixels.fill(0)
+    now = 104.99
+    held = camera.capture_image()
+    assert held.source_id == first.source_id
+    assert not np.shares_memory(first.pixels, held.pixels)
+    np.testing.assert_array_equal(held.pixels, saved)
+    now = 105.0
+    assert camera.capture_image().source_id != first.source_id
+
+
+def test_seeded_zero_hold_reselects_without_repetition(sequence, monkeypatch):
+    monkeypatch.setattr(simulated_camera.time, "monotonic", lambda: 10.0)
+    np.save(sequence / "third.npy", np.ones((2, 2)))
+
+    def playback():
+        camera = SimulatedCameraAdapter(sequence, random_playback=True, hold_seconds=0, seed=17)
+        camera.connect()
+        return [camera.capture_image().source_id for _ in range(15)]
+
+    names = playback()
+    assert names == playback()
+    assert set(names) <= {"first.PNG", "second.npy", "third.npy"}
+    assert all(left != right for left, right in zip(names, names[1:]))
+
+
+def test_single_file_random_playback_and_metadata(tmp_path):
+    pixels = np.array([[0, 1024, 65535]], dtype=np.uint16)
+    Image.fromarray(pixels).save(tmp_path / "one.TiF")
+    camera = SimulatedCameraAdapter(tmp_path, random_playback=True, hold_seconds=0)
+    camera.connect()
+    for _ in range(2):
+        capture = camera.capture_image()
+        np.testing.assert_array_equal(capture.pixels, pixels)
+        assert capture.source_id == "one.TiF"
+        assert capture.metadata["source_filename"] == capture.source_id
+        assert capture.metadata["simulated"] is True
+        assert capture.metadata["acquisition_mode"] == "file_playback"
+        assert capture.metadata["exposure_us"] is None and capture.metadata["gain"] is None
+        assert capture.metadata["image_dtype"] == "uint16"
+        assert capture.metadata["image_shape"] == [1, 3]
+        assert capture.captured_at.utcoffset() is not None
+
+
+@pytest.mark.parametrize("value,error", [
+    (True, TypeError), ("5", TypeError), (None, TypeError), (-1, ValueError),
+    (float("nan"), ValueError), (float("inf"), ValueError), (-float("inf"), ValueError),
+])
+def test_invalid_hold_seconds(tmp_path, value, error):
+    with pytest.raises(error):
+        SimulatedCameraAdapter(tmp_path, random_playback=True, hold_seconds=value)

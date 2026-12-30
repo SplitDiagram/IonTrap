@@ -1,5 +1,6 @@
 """Camera interface checks using a single synthetic frame."""
 
+from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 
 import numpy as np
@@ -40,3 +41,27 @@ def test_capture_preserves_raw_pixels_and_metadata():
     assert capture.pixels.dtype == np.uint16
     assert capture.source_id == "frame-01"
     assert capture.captured_at == timestamp
+
+
+def test_incomplete_camera_is_abstract():
+    class MissingCapture(CameraAdapter):
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+    with pytest.raises(TypeError):
+        MissingCapture()
+
+
+def test_optional_metadata_and_frozen_fields():
+    args = (np.zeros((2, 2)), "demo", datetime.now(timezone.utc))
+    first = CameraCapture(*args)
+    second = CameraCapture(*args)
+    first.metadata["gain"] = 2
+    assert second.metadata == {}
+    explicit = CameraCapture(*args, metadata={"exposure_us": 12})
+    assert explicit.metadata == {"exposure_us": 12}
+    with pytest.raises(FrozenInstanceError):
+        explicit.source_id = "changed"
