@@ -10,7 +10,7 @@ from src.database.database_schema import SCHEMA_STATEMENTS
 from src.database.experiment_records import (
     AttemptOutcome, AttemptRecord, EventRecord, EventStatus, ExperimentPhase,
     ParameterEntry, ParameterSource, ParameterValueRecord, SessionMode,
-    SessionRecord, TimelineEntry,
+    SessionRecord, TimelineEntry, IonLabel, LabelStatus, ObservationRecord,
 )
 from src.database.parameter_definition import ParameterRole
 
@@ -22,12 +22,37 @@ EARLIER = NOW - timedelta(minutes=2)
 @pytest.mark.parametrize("column,enum", [
     ("mode", SessionMode), ("outcome", AttemptOutcome), ("phase", ExperimentPhase),
     ("status", EventStatus), ("source", ParameterSource),
+    ("researcher_label", IonLabel), ("predicted_label", IonLabel), ("label_status", LabelStatus),
 ])
 def test_schema_enums(column, enum):
     schema = "\n".join(SCHEMA_STATEMENTS)
     check = re.search(rf"\b{column}\s+IN\s*\(([^)]*)\)", schema)
     assert check
     assert set(re.findall("'([^']+)'", check.group(1))) == {item.value for item in enum}
+
+
+def test_observation_fields_and_review_state():
+    record = ObservationRecord(
+        observation_id="obs", attempt_id="attempt", event_id="capture",
+        source_id="sample", image_path="observations/obs.npy", captured_at=EARLIER,
+        image_shape=(6, 8), image_dtype="uint16", camera_metadata={"gain": None},
+        roi=(1, 2, 5, 4), researcher_label=None, label_status=LabelStatus.UNREVIEWED,
+        predicted_label=None, features=None, feature_version=None, analysis_config=None,
+        quality_flags=(), notes="sample",
+    )
+    assert not record.is_labelled and record.researcher_label is None
+    assert not record.has_features and record.label_status is LabelStatus.UNREVIEWED
+    reviewed = replace(record, researcher_label=IonLabel.UNCERTAIN,
+                       label_status=LabelStatus.VISUAL_ESTIMATE,
+                       features=(0.0,) * 11 + (None, None), feature_version="v1")
+    assert reviewed.is_labelled and reviewed.has_features
+    assert reviewed.features[0] == 0 and reviewed.features[-1] is None
+    assert reviewed.feature_version == "v1" and reviewed.captured_at == EARLIER
+    assert (reviewed.observation_id, reviewed.attempt_id, reviewed.event_id) == ("obs", "attempt", "capture")
+    assert reviewed.camera_metadata == {"gain": None} and reviewed.roi == (1, 2, 5, 4)
+    assert reviewed.image_shape == (6, 8) and reviewed.image_dtype == "uint16"
+    with pytest.raises(FrozenInstanceError):
+        reviewed.researcher_label = IonLabel.NONE
 
 
 def test_session_and_attempt_activity():
