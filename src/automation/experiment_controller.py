@@ -690,36 +690,22 @@ class ExperimentController:
                 "Action is not the current pending intervention"
             )
 
-        action = next(
-            entry.event
-            for entry in self._reader.get_attempt_timeline(
-                attempt_id
-            )
-            if entry.event.event_id == action_id
+        timeline = self._reader.get_attempt_timeline(
+            attempt_id
         )
 
-        if capture is None:
-            capture = self.capture_image()
+        events = {
+            entry.event.event_id: entry.event
+            for entry in timeline
+        }
 
-        if capture.captured_at.utcoffset() is None:
-            raise ValueError(
-                "Capture timestamp must be timezone-aware"
-            )
+        action = events[action_id]
 
-        if capture.captured_at <= action.timestamp:
-            raise ValueError(
-                "After observation must use a newer frame"
-            )
-
-        # Require the result event to exist and the
-        # capture to be newer than that recorded result.
         results = [
-            entry.event
-            for entry in self._reader.get_attempt_timeline(
-                attempt_id
-            )
-            if entry.event.parent_event_id == action_id
-            and entry.event.event_type == "ACTION_RESULT"
+            event
+            for event in events.values()
+            if event.parent_event_id == action_id
+            and event.event_type == "ACTION_RESULT"
         ]
 
         if len(results) != 1:
@@ -729,32 +715,32 @@ class ExperimentController:
 
         result = results[0]
 
-        if capture.captured_at <= result.timestamp:
-            raise ValueError(
-                "Capture a fresh frame after the action result"
-            )
-
-        # Reuse an observation if a previous assessment
-        # write failed after the image was already saved.
         existing = [
             observation
             for observation in self._reader.list_observations(
                 attempt_id
             )
-            if any(
-                entry.event.event_id == observation.event_id
-                and entry.event.parent_event_id == action_id
-                for entry in self._reader.get_attempt_timeline(
-                    attempt_id
-                )
-            )
+            if events[observation.event_id].parent_event_id
+            == action_id
         ]
 
         if existing:
             raise RuntimeError(
                 "An after observation already exists. "
-                "Complete the pending assessment using "
-                "complete_assessment()."
+                "Use complete_assessment() to finish recording."
+            )
+
+        if capture is None:
+            capture = self.capture_image()
+
+        if capture.captured_at.utcoffset() is None:
+            raise ValueError(
+                "Capture timestamp must be timezone-aware"
+            )
+
+        if capture.captured_at <= result.timestamp:
+            raise ValueError(
+                "Capture a fresh frame after the action result"
             )
 
         observation_id = self._save_observation(
@@ -981,6 +967,7 @@ class ExperimentController:
 
         except Exception as error:
 
+            self._latest_observation_id = None
             self._state = ExperimentState.FAULT
 
             self._logger.record_event(
@@ -1016,12 +1003,14 @@ class ExperimentController:
 
             # The adapter operation already returned.
             # Do not retry it automatically.
+            self._latest_observation_id = None
             self._state = ExperimentState.FAULT
 
             raise
 
         if assess_after:
             self._pending_action_id = request_id
+            self._latest_observation_id = None
 
         return request_id
 
@@ -1075,6 +1064,7 @@ class ExperimentController:
 
         except Exception as error:
 
+            self._latest_observation_id = None
             self._state = ExperimentState.FAULT
 
             self._logger.record_event(
@@ -1140,11 +1130,13 @@ class ExperimentController:
 
         except Exception:
 
+            self._latest_observation_id = None
             self._state = ExperimentState.FAULT
 
             raise
 
         self._pending_action_id = request_id
+        self._latest_observation_id = None
 
         # Endcap changes may invalidate a selected ROI.
         # The full original frame is still retained.
