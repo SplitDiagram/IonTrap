@@ -356,13 +356,15 @@ class ExperimentLogger:
 
         event_type = event_type.strip()
 
-        # Lifecycle events are owned by start/end_attempt.
+        # Dedicated methods keep these events consistent with their records.
         if event_type.upper() in (
             "ATTEMPT_STARTED",
             "ATTEMPT_ENDED",
+            "IMAGE_CAPTURED",
+            "OBSERVATION_LABELLED",
         ):
             raise ValueError(
-                "Use the dedicated attempt lifecycle methods"
+                f"Use the dedicated logger method for {event_type}"
             )
 
         details_json = self._encode_details(details)
@@ -647,10 +649,11 @@ class ExperimentLogger:
 
         if not all(
             isinstance(flag, str)
+            and bool(flag.strip())
             for flag in quality_flags
         ):
-            raise TypeError(
-                "Quality flags must be strings"
+            raise ValueError(
+                "Quality flags must be nonempty strings"
             )
 
         details_json = self._encode_details({
@@ -1252,6 +1255,11 @@ class ExperimentLogger:
             raise ValueError(
                 "Feature vector must be one-dimensional "
                 "and nonempty"
+            )
+
+        if features.feature_version == "v1" and vector.size != 13:
+            raise ValueError(
+                "V1 feature vectors must contain 13 values"
             )
 
         encoded = []

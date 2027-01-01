@@ -806,6 +806,10 @@ class ExperimentReader:
             if (
                 not isinstance(features, list)
                 or not features
+                or (
+                    row["feature_version"] == "v1"
+                    and len(features) != 13
+                )
                 or not all(
                     value is None
                     or (
@@ -831,6 +835,7 @@ class ExperimentReader:
             not isinstance(quality_flags, list)
             or not all(
                 isinstance(flag, str)
+                and bool(flag.strip())
                 for flag in quality_flags
             )
         ):

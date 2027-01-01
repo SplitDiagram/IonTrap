@@ -76,6 +76,7 @@ def test_independent_prediction(log_db, observation_logger, attempt_id, capture,
     ("features", "[]"), ("features", "[true]"), ("features", "[Infinity]"),
     ("features", '["bad"]'), ("features", "[1e999]"),
     ("quality_flags", "{}"), ("quality_flags", "[null]"), ("quality_flags", '["  "]'),
+    ("quality_flags", '[""]'),
 ])
 def test_malformed_metadata(log_db, observation_logger, attempt_id, capture, reader, column, invalid):
     key = observation_logger.record_observation(attempt_id, "SETUP", capture)
@@ -86,10 +87,11 @@ def test_malformed_metadata(log_db, observation_logger, attempt_id, capture, rea
         reader.get_observation(key)
 
 
-def test_truncated_v1_vector(log_db, observation_logger, attempt_id, capture, analysis, reader):
+@pytest.mark.parametrize("size", [12, 14])
+def test_invalid_v1_vector_length(log_db, observation_logger, attempt_id, capture, analysis, reader, size):
     key = observation_logger.record_observation(attempt_id, "SETUP", capture, **analysis)
     with log_db.transaction() as connection:
         connection.execute("UPDATE observations SET features = ? WHERE observation_id = ?",
-                           (json.dumps([0.0] * 12), key))
+                           (json.dumps([0.0] * size), key))
     with pytest.raises(ValueError):
         reader.get_observation(key)

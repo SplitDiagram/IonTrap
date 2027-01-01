@@ -131,6 +131,46 @@ def test_invalid_feature_combinations(observation_logger, attempt_id, capture, a
     assert not image_files(storage)
 
 
+@pytest.mark.parametrize("size", [12, 14])
+def test_invalid_v1_length_leaves_no_capture(
+        observation_logger, reader, attempt_id, capture, analysis, storage, size):
+    with patch.object(analysis["features"], "to_vector", return_value=np.zeros(size)):
+        with pytest.raises(ValueError, match="13 values"):
+            observation_logger.record_observation(attempt_id, "SETUP", capture, **analysis)
+    assert not image_files(storage)
+    assert reader.list_observations(attempt_id) == []
+    assert len(reader.get_attempt_timeline(attempt_id)) == 1
+
+
+@pytest.mark.parametrize("flag", ["", " \t ", None])
+def test_mutated_invalid_flag_leaves_no_capture(
+        observation_logger, reader, attempt_id, capture, analysis, storage, flag):
+    analysis["features"].quality_flags.append(flag)
+    with pytest.raises(ValueError, match="nonempty strings"):
+        observation_logger.record_observation(attempt_id, "SETUP", capture, **analysis)
+    assert not image_files(storage)
+    assert reader.list_observations(attempt_id) == []
+    assert len(reader.get_attempt_timeline(attempt_id)) == 1
+
+
+def test_future_vector_length_and_empty_flags(observation_logger, reader, attempt_id, capture, analysis):
+    features = replace(analysis["features"], feature_version="v2", quality_flags=[])
+    analysis["features"] = features
+    analysis["analysis_config"]["feature_extraction"]["feature_version"] = "v2"
+    with patch.object(features, "to_vector", return_value=np.arange(14, dtype=np.float32)):
+        key = observation_logger.record_observation(attempt_id, "SETUP", capture, **analysis)
+    record = reader.get_observation(key)
+    assert record.feature_version == "v2" and record.features == tuple(range(14))
+    assert record.quality_flags == ()
+
+
+@pytest.mark.parametrize("event_type", ["IMAGE_CAPTURED", " observation_labelled "])
+def test_observation_events_require_dedicated_methods(observation_logger, reader, attempt_id, event_type):
+    with pytest.raises(ValueError, match="dedicated logger method"):
+        observation_logger.record_event(attempt_id, "SETUP", event_type, "COMPLETED")
+    assert len(reader.get_attempt_timeline(attempt_id)) == 1
+
+
 def test_analysis_failure_still_saves_capture(observation_logger, reader, attempt_id, capture, storage):
     key = observation_logger.record_observation(attempt_id, "SETUP", capture, analysis_error="unavailable")
     record = reader.get_observation(key)
