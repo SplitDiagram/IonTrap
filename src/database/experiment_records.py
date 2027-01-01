@@ -175,3 +175,76 @@ class TimelineEntry:
 
     event: EventRecord
     parameters: tuple[ParameterValueRecord, ...]
+
+
+
+
+# ---- observations ------------------------
+
+class IonLabel(str, Enum):
+    """Researcher's assessment of an observed ion state."""
+
+    NONE = "NONE"
+    SINGLE = "SINGLE"
+    MULTIPLE = "MULTIPLE"
+    CLOUD = "CLOUD"
+    UNCERTAIN = "UNCERTAIN"
+
+
+class LabelStatus(str, Enum):
+    """Level of confidence or verification of a label."""
+
+    UNREVIEWED = "UNREVIEWED"
+    VISUAL_ESTIMATE = "VISUAL_ESTIMATE"
+    EXPERIMENTALLY_VERIFIED = "EXPERIMENTALLY_VERIFIED"
+
+
+@dataclass(frozen=True)
+class ObservationRecord:
+    """
+    A persistent scientific camera observation.
+
+    Contains metadata and analysis results.
+    Original image pixels are loaded separately through
+    ObservationStorage.
+    """
+
+    observation_id: str
+    attempt_id: str
+    event_id: str
+
+    source_id: str
+    image_path: str
+    captured_at: datetime
+
+    image_shape: tuple[int, ...]
+    image_dtype: str
+
+    camera_metadata: dict[str, Any]
+    roi: tuple[int, int, int, int] | None
+
+    researcher_label: IonLabel | None
+    label_status: LabelStatus
+
+    predicted_label: IonLabel | None
+
+    features: tuple[float | None, ...] | None
+    feature_version: str | None
+
+    analysis_config: dict[str, Any] | None
+
+    quality_flags: tuple[str, ...]
+
+    notes: str | None
+
+    @property
+    def is_labelled(self) -> bool:
+        """Whether a researcher has assigned a label."""
+
+        return self.researcher_label is not None
+
+    @property
+    def has_features(self) -> bool:
+        """Whether feature extraction results are available."""
+
+        return self.features is not None

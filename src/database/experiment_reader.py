@@ -23,6 +23,9 @@ from .experiment_records import (
     EventRecord,
     ParameterValueRecord,
     TimelineEntry,
+    ObservationRecord,
+    IonLabel,
+    LabelStatus,
 )
 
 
@@ -424,6 +427,115 @@ class ExperimentReader:
 
         return dict(sorted(latest.items()))
 
+    
+    def get_observation(
+        self,
+        observation_id: str,
+    ) -> ObservationRecord:
+        """Retrieve one saved observation."""
+
+        with self._database.transaction() as connection:
+
+            row = connection.execute(
+                """
+                SELECT *
+                FROM observations
+                WHERE observation_id = ?
+                """,
+                (observation_id,),
+            ).fetchone()
+
+        if row is None:
+            raise KeyError(
+                f"Unknown observation: {observation_id}"
+            )
+
+        return self._observation_from_row(row)
+
+
+    def list_observations(
+        self,
+        attempt_id: str,
+    ) -> list[ObservationRecord]:
+        """
+        Retrieve observations in experimental event order.
+        """
+
+        with self._database.transaction() as connection:
+
+            attempt = connection.execute(
+                """
+                SELECT 1
+                FROM attempts
+                WHERE attempt_id = ?
+                """,
+                (attempt_id,),
+            ).fetchone()
+
+            if attempt is None:
+                raise KeyError(
+                    f"Unknown attempt: {attempt_id}"
+                )
+
+            rows = connection.execute(
+                """
+                SELECT o.*
+                FROM observations AS o
+                JOIN events AS e
+                    ON e.event_id = o.event_id
+                WHERE o.attempt_id = ?
+                ORDER BY e.sequence_number
+                """,
+                (attempt_id,),
+            ).fetchall()
+
+        return [
+            self._observation_from_row(row)
+            for row in rows
+        ]
+
+
+    def get_observation_for_event(
+        self,
+        event_id: str,
+    ) -> ObservationRecord | None:
+        """
+        Retrieve the observation belonging to an event.
+
+        Returns None if the event exists but has no observation.
+        """
+
+        with self._database.transaction() as connection:
+
+            event = connection.execute(
+                """
+                SELECT 1
+                FROM events
+                WHERE event_id = ?
+                """,
+                (event_id,),
+            ).fetchone()
+
+            if event is None:
+                raise KeyError(
+                    f"Unknown event: {event_id}"
+                )
+
+            row = connection.execute(
+                """
+                SELECT *
+                FROM observations
+                WHERE event_id = ?
+                """,
+                (event_id,),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        return self._observation_from_row(row)
+
+
     # --------------------------------------------------
     # Database row conversion
     # --------------------------------------------------
@@ -579,4 +691,207 @@ class ExperimentReader:
             measured_at=cls._optional_timestamp(
                 row["measured_at"]
             ),
+        )
+
+
+        
+    @classmethod
+    def _observation_from_row(
+        cls,
+        row: sqlite3.Row,
+    ) -> ObservationRecord:
+        """Convert a stored observation into a Python record."""
+
+        def parse_json(value):
+
+            if value is None:
+                return None
+
+            def reject_constant(constant):
+                raise ValueError(
+                    f"Invalid JSON constant: {constant}"
+                )
+
+            def parse_finite_float(number):
+
+                result = float(number)
+
+                if not math.isfinite(result):
+                    raise ValueError(
+                        "Stored JSON contains a non-finite number"
+                    )
+
+                return result
+
+            return json.loads(
+                value,
+                parse_constant=reject_constant,
+                parse_float=parse_finite_float,
+            )
+
+        image_shape = parse_json(
+            row["image_shape"]
+        )
+
+        camera_metadata = parse_json(
+            row["camera_metadata"]
+        )
+
+        roi = parse_json(
+            row["roi"]
+        )
+
+        features = parse_json(
+            row["features"]
+        )
+
+        analysis_config = parse_json(
+            row["analysis_config"]
+        )
+
+        quality_flags = parse_json(
+            row["quality_flags"]
+        )
+
+        # Basic structural validation of stored metadata.
+        if (
+            not isinstance(image_shape, list)
+            or len(image_shape) not in (2, 3)
+            or not all(
+                type(size) is int and size > 0
+                for size in image_shape
+            )
+        ):
+            raise ValueError(
+                "Invalid stored image shape"
+            )
+
+        if (
+            len(image_shape) == 3
+            and image_shape[2] not in (3, 4)
+        ):
+            raise ValueError(
+                "Invalid stored image channel count"
+            )
+
+        if not isinstance(camera_metadata, dict):
+            raise ValueError(
+                "Invalid stored camera metadata"
+            )
+
+        if roi is not None:
+
+            if (
+                not isinstance(roi, list)
+                or len(roi) != 4
+                or not all(
+                    type(value) is int
+                    for value in roi
+                )
+            ):
+                raise ValueError("Invalid stored ROI")
+
+            x, y, width, height = roi
+
+            if (
+                x < 0 or y < 0
+                or width <= 0 or height <= 0
+                or x + width > image_shape[1]
+                or y + height > image_shape[0]
+            ):
+                raise ValueError("Stored ROI is out of bounds")
+
+        if features is not None:
+
+            if (
+                not isinstance(features, list)
+                or not features
+                or not all(
+                    value is None
+                    or (
+                        type(value) in (int, float)
+                        and math.isfinite(value)
+                    )
+                    for value in features
+                )
+            ):
+                raise ValueError(
+                    "Invalid stored feature vector"
+                )
+
+        if (
+            analysis_config is not None
+            and not isinstance(analysis_config, dict)
+        ):
+            raise ValueError(
+                "Invalid stored analysis configuration"
+            )
+
+        if (
+            not isinstance(quality_flags, list)
+            or not all(
+                isinstance(flag, str)
+                for flag in quality_flags
+            )
+        ):
+            raise ValueError(
+                "Invalid stored quality flags"
+            )
+
+        researcher_label = (
+            IonLabel(row["researcher_label"])
+            if row["researcher_label"] is not None
+            else None
+        )
+
+        predicted_label = (
+            IonLabel(row["predicted_label"])
+            if row["predicted_label"] is not None
+            else None
+        )
+
+        return ObservationRecord(
+            observation_id=row["observation_id"],
+            attempt_id=row["attempt_id"],
+            event_id=row["event_id"],
+
+            source_id=row["source_id"],
+            image_path=row["image_path"],
+
+            captured_at=cls._parse_timestamp(
+                row["captured_at"]
+            ),
+
+            image_shape=tuple(image_shape),
+            image_dtype=row["image_dtype"],
+
+            camera_metadata=camera_metadata,
+
+            roi=(
+                tuple(roi)
+                if roi is not None
+                else None
+            ),
+
+            researcher_label=researcher_label,
+
+            label_status=LabelStatus(
+                row["label_status"]
+            ),
+
+            predicted_label=predicted_label,
+
+            features=(
+                tuple(features)
+                if features is not None
+                else None
+            ),
+
+            feature_version=row["feature_version"],
+
+            analysis_config=analysis_config,
+
+            quality_flags=tuple(quality_flags),
+
+            notes=row["notes"],
         )

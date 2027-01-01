@@ -1,11 +1,14 @@
 
 import json
 import sqlite3
+import math
 
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
+
+from database.observation_storage import ObservationStorage
 
 from .experiment_database import ExperimentDatabase
 from .parameter_registry import ParameterRegistry
@@ -15,6 +18,12 @@ from .parameter_definition import (
     ParameterValue,
 )
 
+from ..hardware.camera_adapter import CameraCapture
+
+from ..classification_system.feature_extraction.image_features import (
+    ImageFeatures,
+)
+
 from .experiment_records import (
     SessionMode,
     AttemptOutcome,
@@ -22,6 +31,8 @@ from .experiment_records import (
     EventStatus,
     ParameterSource,
     ParameterEntry,
+    IonLabel,
+    LabelStatus
 )
 
 
@@ -35,9 +46,11 @@ class ExperimentLogger:
     execute hardware operations or determine ion states.
     """
 
+    
     def __init__(
         self,
         database: ExperimentDatabase,
+        observation_storage: ObservationStorage | None = None,
     ) -> None:
 
         if not isinstance(database, ExperimentDatabase):
@@ -48,8 +61,23 @@ class ExperimentLogger:
         if not database.is_open:
             raise RuntimeError("Database must be open")
 
+        if (
+            observation_storage is not None
+            and not isinstance(
+                observation_storage,
+                ObservationStorage,
+            )
+        ):
+            raise TypeError(
+                "Invalid observation storage"
+            )
+
         self._database = database
+
         self._registry = ParameterRegistry(database)
+
+        self._observation_storage = observation_storage
+
 
     # --------------------------------------------------
     # Session management
@@ -478,6 +506,418 @@ class ExperimentLogger:
             parent_event_id=parent_event_id,
         )
 
+    
+    def record_observation(
+        self,
+        attempt_id: str,
+        phase: ExperimentPhase,
+        capture: CameraCapture,
+        *,
+        features: ImageFeatures | None = None,
+        roi: tuple[int, int, int, int] | None = None,
+        analysis_config: dict[str, Any] | None = None,
+        parent_event_id: str | None = None,
+        analysis_error: str | None = None,
+        notes: str | None = None,
+    ) -> str:
+        """
+        Save a raw camera frame and its scientific metadata.
+
+        Feature extraction and classification are optional.
+
+        Creates an IMAGE_CAPTURED event and its associated
+        observation in one database transaction.
+        """
+
+        self._validate_text("attempt_id", attempt_id)
+        self._validate_optional_text("notes", notes)
+
+        self._validate_optional_text(
+            "parent_event_id",
+            parent_event_id,
+        )
+
+        self._validate_optional_text(
+            "analysis_error",
+            analysis_error,
+        )
+
+        phase = ExperimentPhase(phase)
+
+        if self._observation_storage is None:
+            raise RuntimeError(
+                "Observation storage is not configured"
+            )
+
+        if not isinstance(capture, CameraCapture):
+            raise TypeError(
+                "capture must be a CameraCapture"
+            )
+
+        self._validate_text(
+            "source_id",
+            capture.source_id,
+        )
+
+        captured_at = self._encode_timestamp(
+            capture.captured_at
+        )
+
+        # Validate the frame before making an independent copy.
+        ObservationStorage._validate_image(
+            capture.pixels
+        )
+
+        pixels = capture.pixels.copy()
+
+        if roi is not None:
+
+            self._validate_roi(
+                roi,
+                pixels.shape,
+            )
+
+        # ----------------------------------------------
+        # Prepare camera metadata and analysis results.
+        # ----------------------------------------------
+
+        if not isinstance(capture.metadata, dict):
+            raise TypeError(
+                "Camera metadata must be a dictionary"
+            )
+
+        camera_metadata_json = self._encode_details(
+            capture.metadata
+        )
+
+        features_json = None
+        feature_version = None
+        quality_flags = []
+
+        if features is not None:
+
+            if not isinstance(features, ImageFeatures):
+                raise TypeError(
+                    "features must be an ImageFeatures object"
+                )
+
+            if features.source_id != capture.source_id:
+                raise ValueError(
+                    "Feature source does not match capture source"
+                )
+
+            if analysis_config is None:
+                raise ValueError(
+                    "Analysis configuration is required "
+                    "when recording extracted features"
+                )
+
+            if analysis_error is not None:
+                raise ValueError(
+                    "Cannot supply both features and "
+                    "an analysis error"
+                )
+
+            features_json = self._encode_feature_vector(
+                features
+            )
+
+            feature_version = features.feature_version
+
+            self._validate_text(
+                "feature_version",
+                feature_version,
+            )
+
+            quality_flags = list(
+                features.quality_flags
+            )
+
+        elif analysis_error is not None:
+
+            quality_flags.append(
+                "analysis_failed"
+            )
+
+        analysis_config_json = (
+            self._encode_details(analysis_config)
+            if analysis_config is not None
+            else None
+        )
+
+        if not all(
+            isinstance(flag, str)
+            for flag in quality_flags
+        ):
+            raise TypeError(
+                "Quality flags must be strings"
+            )
+
+        details_json = self._encode_details({
+            "source_id": capture.source_id,
+            "analysis_status": (
+                "COMPLETED"
+                if features is not None
+                else "FAILED"
+                if analysis_error is not None
+                else "NOT_PERFORMED"
+            ),
+            "analysis_error": analysis_error,
+        })
+
+        observation_id = self._new_id()
+
+        # ----------------------------------------------
+        # Check that the attempt is available.
+        # ----------------------------------------------
+
+        with self._database.transaction() as connection:
+
+            attempt = self._require_active_attempt(
+                connection,
+                attempt_id,
+            )
+
+            if (
+                attempt["session_mode"] == "LABORATORY"
+                and capture.metadata.get("simulated") is True
+            ):
+                raise ValueError(
+                    "Simulated images cannot be recorded "
+                    "in a laboratory session"
+                )
+
+        # ----------------------------------------------
+        # Save the original image outside the database.
+        # ----------------------------------------------
+
+        image_path = self._observation_storage.save(
+            observation_id,
+            pixels,
+        )
+
+        # ----------------------------------------------
+        # Save the event and observation atomically.
+        # ----------------------------------------------
+
+        try:
+
+            with self._database.transaction() as connection:
+
+                # Recheck because file saving happened
+                # outside the database transaction.
+                attempt = self._require_active_attempt(
+                    connection,
+                    attempt_id,
+                )
+
+                event_id = self._insert_event(
+                    connection=connection,
+                    attempt_id=attempt_id,
+                    phase=phase,
+                    event_type="IMAGE_CAPTURED",
+                    status=EventStatus.COMPLETED,
+                    details_json=details_json,
+                    timestamp=self._utc_now(),
+                    parent_event_id=parent_event_id,
+                )
+
+                connection.execute(
+                    """
+                    INSERT INTO observations (
+                        observation_id,
+                        attempt_id,
+                        event_id,
+                        source_id,
+                        image_path,
+                        captured_at,
+                        image_shape,
+                        image_dtype,
+                        camera_metadata,
+                        roi,
+                        researcher_label,
+                        label_status,
+                        predicted_label,
+                        features,
+                        feature_version,
+                        analysis_config,
+                        quality_flags,
+                        notes
+                    )
+                    VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        observation_id,
+                        attempt_id,
+                        event_id,
+                        capture.source_id,
+                        image_path,
+                        captured_at,
+                        json.dumps(list(pixels.shape)),
+                        str(pixels.dtype),
+                        camera_metadata_json,
+                        (
+                            json.dumps(list(roi))
+                            if roi is not None
+                            else None
+                        ),
+                        None,
+                        LabelStatus.UNREVIEWED.value,
+                        None,
+                        features_json,
+                        feature_version,
+                        analysis_config_json,
+                        json.dumps(quality_flags),
+                        notes,
+                    ),
+                )
+
+        except BaseException:
+
+            # The database transaction failed.
+            # Remove the image that we just created.
+            self._observation_storage.remove(
+                image_path
+            )
+
+            raise
+
+        return observation_id
+
+
+    
+    def label_observation(
+        self,
+        observation_id: str,
+        label: IonLabel | None,
+        label_status: LabelStatus = LabelStatus.VISUAL_ESTIMATE,
+        *,
+        notes: str | None = None,
+        labelled_by: str | None = None,
+    ) -> str:
+        """
+        Record or revise a researcher's observation label.
+
+        The observations table holds the latest assessment.
+        Every assessment is also recorded in the event history.
+
+        Historical observations may be labelled after an
+        attempt has finished.
+        """
+
+        self._validate_text(
+            "observation_id",
+            observation_id,
+        )
+
+        self._validate_optional_text("notes", notes)
+
+        if labelled_by is not None:
+            self._validate_text(
+                "labelled_by",
+                labelled_by,
+            )
+
+        label_status = LabelStatus(label_status)
+
+        if label is not None:
+            label = IonLabel(label)
+
+        if label_status == LabelStatus.UNREVIEWED:
+
+            if label is not None:
+                raise ValueError(
+                    "Unreviewed observations cannot have a label"
+                )
+
+        elif label is None:
+
+            raise ValueError(
+                "A reviewed observation requires a label"
+            )
+
+        with self._database.transaction() as connection:
+
+            observation = connection.execute(
+                """
+                SELECT
+                    o.*,
+                    s.operator
+                FROM observations AS o
+                JOIN attempts AS a
+                    ON a.attempt_id = o.attempt_id
+                JOIN sessions AS s
+                    ON s.session_id = a.session_id
+                WHERE o.observation_id = ?
+                """,
+                (observation_id,),
+            ).fetchone()
+
+            if observation is None:
+                raise KeyError(
+                    f"Unknown observation: {observation_id}"
+                )
+
+            new_label = (
+                label.value
+                if label is not None
+                else None
+            )
+
+            details_json = self._encode_details({
+                "observation_id": observation_id,
+
+                "previous_label":
+                    observation["researcher_label"],
+
+                "previous_label_status":
+                    observation["label_status"],
+
+                "new_label": new_label,
+
+                "new_label_status":
+                    label_status.value,
+
+                "labelled_by": (
+                    labelled_by
+                    if labelled_by is not None
+                    else observation["operator"]
+                ),
+
+                "notes": notes,
+            })
+
+            event_id = self._insert_event(
+                connection=connection,
+                attempt_id=observation["attempt_id"],
+                phase=ExperimentPhase.ASSESSMENT,
+                event_type="OBSERVATION_LABELLED",
+                status=EventStatus.COMPLETED,
+                details_json=details_json,
+                timestamp=self._utc_now(),
+                parent_event_id=observation["event_id"],
+            )
+
+            connection.execute(
+                """
+                UPDATE observations
+                SET researcher_label = ?,
+                    label_status = ?
+                WHERE observation_id = ?
+                """,
+                (
+                    new_label,
+                    label_status.value,
+                    observation_id,
+                ),
+            )
+
+        return event_id
+
+
     # --------------------------------------------------
     # Internal event and parameter handling
     # --------------------------------------------------
@@ -792,3 +1232,95 @@ class ExperimentLogger:
         check_keys(details)
 
         return encoded
+
+
+    
+    @staticmethod
+    def _encode_feature_vector(
+        features: ImageFeatures,
+    ) -> str:
+        """
+        Encode the existing evidence vector as strict JSON.
+
+        Unavailable features represented by NaN become null.
+        Infinite values are rejected.
+        """
+
+        vector = features.to_vector()
+
+        if vector.ndim != 1 or vector.size == 0:
+            raise ValueError(
+                "Feature vector must be one-dimensional "
+                "and nonempty"
+            )
+
+        encoded = []
+
+        for value in vector:
+
+            value = float(value)
+
+            if math.isnan(value):
+
+                encoded.append(None)
+
+            elif not math.isfinite(value):
+
+                raise ValueError(
+                    "Feature vector contains infinity"
+                )
+
+            else:
+
+                encoded.append(value)
+
+        return json.dumps(
+            encoded,
+            allow_nan=False,
+        )
+
+
+    @staticmethod
+    def _validate_roi(
+        roi: tuple[int, int, int, int],
+        image_shape: tuple[int, ...],
+    ) -> None:
+        """Validate ROI coordinates against the original frame."""
+
+        if not isinstance(roi, (tuple, list)):
+            raise TypeError(
+                "ROI must contain x, y, width and height"
+            )
+
+        if len(roi) != 4:
+            raise ValueError(
+                "ROI must contain four coordinates"
+            )
+
+        if not all(type(value) is int for value in roi):
+            raise TypeError(
+                "ROI coordinates must be integers"
+            )
+
+        x, y, width, height = roi
+
+        if x < 0 or y < 0:
+            raise ValueError(
+                "ROI origin cannot be negative"
+            )
+
+        if width <= 0 or height <= 0:
+            raise ValueError(
+                "ROI dimensions must be positive"
+            )
+
+        image_height, image_width = image_shape[:2]
+
+        if (
+            x + width > image_width
+            or y + height > image_height
+        ):
+            raise ValueError(
+                "ROI extends beyond the original image"
+            )
+
