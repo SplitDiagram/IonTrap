@@ -14,9 +14,7 @@ from src.preprocessing.image_preprocessor import ImagePreprocessor
 from src.preprocessing.preprocessing_config import PreprocessingConfig
 from src.services.image_display_processor import ImageDisplayProcessor
 from src.services.vision_service import VisionService
-from src.automation.experiment_controller import ExperimentController
 from src.hardware.simulated_camera import SimulatedCameraAdapter
-from src.hardware.simulated_trap import SimulatedTrapAdapter
 
 
 @pytest.mark.parametrize("kind", ["gray", "rgb", "rgba", "uint16"])
@@ -64,16 +62,16 @@ def test_display_does_not_change_analysis(tmp_path, kind):
     camera.disconnect()
 
 
-def test_controller_camera_capture_and_roi(tmp_path):
+def test_controller_camera_capture_and_roi(simulation):
     pixels = np.zeros((32, 48), dtype=np.uint8)
     pixels[:, 24:] = 80
-    np.save(tmp_path / "split.npy", pixels)
-    controller = ExperimentController(SimulatedTrapAdapter(), SimulatedCameraAdapter(tmp_path))
+    np.save(simulation.images / "0.npy", pixels)
+    controller = simulation.controller
     controller.connect_camera()
     capture = controller.capture_image()
     controller.disconnect_camera()
     assert isinstance(capture, CameraCapture) and capture.metadata["simulated"] is True
-    assert capture.source_id == "split.npy" and not controller.camera_connected
+    assert capture.source_id == "0.npy" and not controller.camera_connected
     for left, scale, expected in [(0, 100, 0), (24, 100, 0.8), (24, 200, 0.4)]:
         config = PreprocessingConfig(roi=(left, 0, 24, 32), output_size=(24, 32), signal_scale=scale)
         service = VisionService(ImagePreprocessor(config), ImageFeatureExtractor(FeatureExtractionConfig()))
