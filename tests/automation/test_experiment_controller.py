@@ -282,7 +282,8 @@ def test_log_failure_never_replays_operation(ready, simulation, loading, failure
             invoke.assert_called_once_with(argument)
 
 
-def test_prepared_sequence_cannot_cross_attempt_after_failed_result(ready, simulation):
+@pytest.fixture
+def failed_preparation(ready, simulation):
     with simulation.database.transaction() as connection:
         connection.execute("""CREATE TEMP TRIGGER fail_result BEFORE INSERT ON events
                               WHEN NEW.event_type = 'ACTION_RESULT'
@@ -290,17 +291,37 @@ def test_prepared_sequence_cannot_cross_attempt_after_failed_result(ready, simul
     with pytest.raises(sqlite3.IntegrityError):
         ready.prepare_ablation(CONFIG)
     assert ready.state is ExperimentState.FAULT
-    try:
-        ready.end_attempt("FAILED")
+    assert simulation.trap.prepared_ablation is CONFIG
+    with pytest.raises(RuntimeError):
+        ready.execute_ablation(APPROVAL)
+    assert not any(item["action"] == "execute_ablation" for item in simulation.trap.events)
+    failed = ready.attempt_id
+    ready.end_attempt("FAILED")
+    assert simulation.reader.get_attempt(failed).outcome is AttemptOutcome.FAILED
+    assert ready.attempt_id is None and ready.state is ExperimentState.FAULT
+    with simulation.database.transaction() as connection:
+        connection.execute("DROP TRIGGER fail_result")
+    return failed
+
+
+def test_prepared_sequence_cannot_cross_attempt_after_failed_result(ready, simulation, failed_preparation):
+    with pytest.raises(RuntimeError, match="(?i)fault"):
         ready.start_attempt()
-    except RuntimeError as error:
-        assert "fault" in str(error).lower() or "prepared" in str(error).lower()
-        return
-    if simulation.trap.prepared_ablation is not None:
-        with pytest.raises(RuntimeError):
-            ready.execute_ablation(APPROVAL)
-        assert not any(item["action"] == "execute_ablation" for item in simulation.trap.events)
+    assert ready.attempt_id is None
+    assert [item.attempt_id for item in simulation.reader.list_attempts(ready.session_id)] == [failed_preparation]
+
+
+def test_disconnect_clears_preparation_and_allows_recovery(ready, simulation, failed_preparation):
+    ready.disconnect_trap()
     assert simulation.trap.prepared_ablation is None
+    assert ready.state is ExperimentState.DISCONNECTED
+    ready.connect_trap()
+    assert ready.start_attempt() != failed_preparation
+    ready.configure_channels()
+    ready.apply_idle_settings()
+    assert ready.state is ExperimentState.IDLE_READY
+    with pytest.raises(RuntimeError):
+        ready.execute_ablation(APPROVAL)
 
 
 def test_manual_parameters_and_measurements(ready, simulation):
@@ -325,6 +346,57 @@ def test_manual_parameters_and_measurements(ready, simulation):
     assert measurement.measured_at == observed and measurement.recorded_at != observed
     assert measurement.event_id == event_id and ready.get_timeline()[-1].event.parent_event_id == request
     assert "ablation_current" not in ready.get_latest_parameters()
+
+
+def test_delayed_current_uses_explicit_loading_action(ready):
+    ready.prepare_ablation(CONFIG)
+    loading = ready.execute_ablation(APPROVAL)
+    observed = ready.get_timeline()[-1].event.timestamp
+    ready.dismiss_pending_action("Deferred measurement entry")
+    adjustment = ready.set_fdt_amplitude(2.0)
+    event_id = ready.record_ablation_current(1.25, measured_at=observed, action_id=loading)
+    entry = ready.get_timeline()[-1]
+    assert entry.event.event_id == event_id and entry.event.parent_event_id == loading
+    assert ready.pending_action_id == adjustment
+    measurement, = entry.parameters
+    assert measurement.parameter_id == "ablation_current" and measurement.value == 1.25
+    assert measurement.source is ParameterSource.MANUAL
+    assert measurement.measured_at == observed and measurement.recorded_at == entry.event.timestamp
+
+
+@pytest.mark.parametrize("case", ["missing", "pending_adjustment", "explicit_adjustment",
+                                  "unknown", "other_attempt", "preparation", "result"])
+def test_invalid_current_association_leaves_no_records(ready, simulation, case):
+    kwargs = {}
+    if case in ("pending_adjustment", "explicit_adjustment"):
+        adjustment = ready.set_trap_drive(2.0)
+        if case == "explicit_adjustment":
+            kwargs["action_id"] = adjustment
+    elif case == "unknown":
+        kwargs["action_id"] = "unknown"
+    elif case in ("other_attempt", "preparation", "result"):
+        preparation = ready.prepare_ablation(CONFIG)
+        execution = ready.execute_ablation(APPROVAL)
+        if case == "other_attempt":
+            ready.dismiss_pending_action("Close original attempt")
+            ready.end_attempt("INCOMPLETE")
+            ready.start_attempt()
+            kwargs["action_id"] = execution
+        elif case == "preparation":
+            kwargs["action_id"] = preparation
+        else:
+            kwargs["action_id"] = ready.get_timeline()[-1].event.event_id
+    prior = ready.get_timeline()
+    pending = ready.pending_action_id
+    history = simulation.reader.get_parameter_history(ready.attempt_id)
+    with pytest.raises((KeyError, RuntimeError, ValueError)) as error:
+        ready.record_ablation_current(1.25, **kwargs)
+    if case == "missing":
+        assert "ablation" in str(error.value).lower()
+    assert ready.pending_action_id == pending
+    assert ready.get_timeline() == prior
+    assert simulation.reader.get_parameter_history(ready.attempt_id) == history
+    assert ready.get_latest_measurements() == {}
 
 
 @pytest.mark.parametrize("key,value,error", [

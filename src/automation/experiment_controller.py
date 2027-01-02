@@ -226,6 +226,12 @@ class ExperimentController:
                 "An attempt is already active"
             )
 
+        if self._state == ExperimentState.FAULT:
+            raise RuntimeError(
+                "Resolve the equipment fault before "
+                "starting another attempt"
+            )
+
         self._attempt_id = self._logger.start_attempt(
             session_id=self._session_id,
             notes=notes,
@@ -527,15 +533,48 @@ class ExperimentController:
         current_na: float,
         measured_at: datetime | None = None,
         notes: str | None = None,
+        action_id: str | None = None,
     ) -> str:
-        """Record the current observed during loading."""
+        """Record a manual current reading for an ablation in the active attempt."""
 
-        return self.record_measurement(
+        attempt_id = self._require_attempt()
+
+        if action_id is None:
+            action_id = self._pending_action_id
+
+        if action_id is None:
+            raise RuntimeError(
+                "Select the associated ablation action"
+            )
+
+        timeline = self._reader.get_attempt_timeline(attempt_id)
+        action = next(
+            (
+                entry.event
+                for entry in timeline
+                if entry.event.event_id == action_id
+            ),
+            None,
+        )
+
+        if (
+            action is None
+            or action.event_type != "ABLATION_EXECUTED"
+            or action.status != EventStatus.REQUESTED
+        ):
+            raise ValueError(
+                "Select an ablation execution request from the active attempt"
+            )
+
+        return self._logger.record_measurement(
+            attempt_id=attempt_id,
             parameter_id="ablation_current",
             value=current_na,
             phase=ExperimentPhase.ABLATION,
+            source=ParameterSource.MANUAL,
             measured_at=measured_at,
-            notes=notes,
+            parent_event_id=action_id,
+            details={"notes": notes},
         )
 
     # ==================================================

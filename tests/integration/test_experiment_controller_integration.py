@@ -190,7 +190,10 @@ def test_assessment_recovery_reuses_saved_capture(ready, simulation):
 def test_closed_history_reopens_with_retrospective_labels(ready, simulation):
     attempt = ready.attempt_id
     ready.record_initial_parameters({"trap_drive_amp": 2.0})
+    ready.prepare_ablation(AblationConfig())
+    ready.execute_ablation(SimulationApproval("tester", True))
     ready.record_ablation_current(0.0)
+    ready.dismiss_pending_action("History fixture")
     key = ready.capture_observation()
     ready.label_observation(key, IonLabel.UNCERTAIN)
     ready.end_attempt("INCOMPLETE")
